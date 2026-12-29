@@ -1,0 +1,189 @@
+{
+  "cuda_available": false,
+  "geometry_audit": {
+    "Circular(D=1.2)": {
+      "max_roundtrip_h_err": 7.771561172376096e-16,
+      "max_dI1_dh_err": 5.4475757238492406e-11
+    },
+    "Rectangular(2.0x1.5)": {
+      "max_roundtrip_h_err": 0.0,
+      "max_dI1_dh_err": 5.5573767809846686e-11
+    },
+    "Trapezoidal(1.0,1.5,m=0.5)": {
+      "max_roundtrip_h_err": 2.220446049250313e-16,
+      "max_dI1_dh_err": 7.833644843913135e-11
+    },
+    "EggShaped(H=1.8)": {
+      "max_roundtrip_h_err": 2.220446049250313e-16,
+      "max_dI1_dh_err": 1.3205370130719984e-10
+    },
+    "Horseshoe(D=2.0)": {
+      "max_roundtrip_h_err": 4.440892098500626e-16,
+      "max_dI1_dh_err": 2.406372878738239e-10
+    }
+  },
+  "sloped_lake_at_rest": {
+    "Circular_FreeSurface": {
+      "steps": 8,
+      "max_abs_u": 1.5136146700724544e-15,
+      "max_hgl_err": 5.551115123125783e-16,
+      "rel_mass_err": 0.0
+    },
+    "Box_FreeSurface": {
+      "steps": 9,
+      "max_abs_u": 7.159821952048985e-16,
+      "max_hgl_err": 2.220446049250313e-16,
+      "rel_mass_err": 0.0
+    },
+    "Egg_FreeSurface": {
+      "steps": 7,
+      "max_abs_u": 1.1204658631279851e-15,
+      "max_hgl_err": 2.220446049250313e-16,
+      "rel_mass_err": 0.0
+    },
+    "Horseshoe_FreeSurface": {
+      "steps": 9,
+      "max_abs_u": 6.968644669977215e-16,
+      "max_hgl_err": 2.220446049250313e-16,
+      "rel_mass_err": 0.0
+    },
+    "Circular_WetDryShore": {
+      "steps": 5,
+      "max_abs_u": 3.4234853313087206e-15,
+      "max_hgl_err": 6.661338147750939e-16,
+      "rel_mass_err": 3.8024300900950136e-16
+    },
+    "Circular_MixedPressurized": {
+      "steps": 2500,
+      "max_abs_u": 4.450746058272211e-13,
+      "max_hgl_err": 2.1406210137797643e-11,
+      "rel_mass_err": 0.0
+    },
+    "Box_MixedPressurized": {
+      "steps": 2500,
+      "max_abs_u": 3.544529684007724e-13,
+      "max_hgl_err": 3.8618885866981145e-11,
+      "rel_mass_err": 6.412208797611887e-15
+    }
+  },
+  "ritter_dambreak": {
+    "N=100": {
+      "depth_norms": {
+        "L1": 0.00868421626122487,
+        "L2": 0.01651717771139685,
+        "L_inf": 0.07622089245627284
+      },
+      "discharge_norms": {
+        "L1": 0.0411370610434292,
+        "L2": 0.09222836176411464,
+        "L_inf": 0.4467471393751252
+      },
+      "rel_mass_err": 4.263256414560601e-16,
+      "steps": 23,
+      "mcups": 33.33091804941671
+    },
+    "N=400": {
+      "depth_norms": {
+        "L1": 0.003295897071795696,
+        "L2": 0.007078040621121909,
+        "L_inf": 0.04115904974689699
+      },
+      "discharge_norms": {
+        "L1": 0.017121267059026963,
+        "L2": 0.04336141591524111,
+        "L_inf": 0.24951512307881837
+      },
+      "rel_mass_err": 2.502957840988529e-12,
+      "steps": 102,
+      "mcups": 40.008903942347956
+    },
+    "N=1600": {
+      "depth_norms": {
+        "L1": 0.0011827560714468357,
+        "L2": 0.0028408564595763168,
+        "L_inf": 0.024251456968560903
+      },
+      "discharge_norms": {
+        "L1": 0.006209974464632507,
+        "L2": 0.017595108290344302,
+        "L_inf": 0.14907447435006227
+      },
+      "rel_mass_err": 3.901874379153014e-12,
+      "steps": 444,
+      "mcups": 42.82271108269123
+    }
+  },
+  "joukowsky_water_hammer": {
+    "N=100": {
+      "expected_compression_head_m": 151.97162129779284,
+      "numerical_compression_head_m": 152.07117436130795,
+      "compression_head_err_m": 0.09955306351511695,
+      "shock_front_x_at_0p5s_m": 495.0,
+      "expected_shock_front_x_m": 500.0,
+      "rarefaction_head_at_2p5s_m": 0.9781505883173781,
+      "note_rarefaction": "H0=50m < Joukowsky dH=101.97m -> drops to atmospheric/free-surface in non-cavitating TPA (expected ~0-1m); cavitation model needed for sub-atmospheric column separation",
+      "rel_mass_err": 2.0245446588179735e-15,
+      "mcups": 10.869125493558215
+    },
+    "N=400": {
+      "expected_compression_head_m": 151.97162129779284,
+      "numerical_compression_head_m": 152.07141630900026,
+      "compression_head_err_m": 0.09979501120741929,
+      "shock_front_x_at_0p5s_m": 498.75,
+      "expected_shock_front_x_m": 500.0,
+      "rarefaction_head_at_2p5s_m": 0.9616693734717823,
+      "note_rarefaction": "H0=50m < Joukowsky dH=101.97m -> drops to atmospheric/free-surface in non-cavitating TPA (expected ~0-1m); cavitation model needed for sub-atmospheric column separation",
+      "rel_mass_err": 4.627496078281489e-15,
+      "mcups": 14.721464312627331
+    }
+  },
+  "adversarial_pressurization_bore": {
+    "Circular_D1p0": {
+      "steps": 14045,
+      "pressurized_cells": 51,
+      "max_piezometric_depth_m": 4.672057093767611,
+      "min_piezometric_depth_m": 0.2590405791997977,
+      "overshoot_above_inlet_head_m": 0.6720570937676111,
+      "rel_mass_err": 7.549504590081688e-07,
+      "mcups": 0.6542092236355701
+    },
+    "Box_1p0x1p0": {
+      "steps": 13905,
+      "pressurized_cells": 23,
+      "max_piezometric_depth_m": 2.542850239620111,
+      "min_piezometric_depth_m": 0.10278686586273207,
+      "overshoot_above_inlet_head_m": 0.0,
+      "rel_mass_err": 3.368671100337696e-15,
+      "mcups": 16.75196222492153
+    },
+    "Egg_H1p2": {
+      "steps": 12934,
+      "pressurized_cells": 12,
+      "max_piezometric_depth_m": 2.5011871742777156,
+      "min_piezometric_depth_m": 0.08374604272778206,
+      "overshoot_above_inlet_head_m": 0.0,
+      "rel_mass_err": 5.566644304692621e-07,
+      "mcups": 5.124439428264224
+    }
+  },
+  "cpu_throughput_scaling": {
+    "N=200": {
+      "steps": 1634,
+      "wall_time_s": 0.512942816,
+      "mcups": 0.6371080553353533,
+      "used_gpu": false
+    },
+    "N=2000": {
+      "steps": 2000,
+      "wall_time_s": 6.804059808,
+      "mcups": 0.5878843092027094,
+      "used_gpu": false
+    },
+    "N=10000": {
+      "steps": 2000,
+      "wall_time_s": 9.250951592,
+      "mcups": 2.161939753019086,
+      "used_gpu": false
+    }
+  }
+}

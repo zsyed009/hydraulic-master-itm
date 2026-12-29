@@ -1,0 +1,48 @@
+# Build artifacts
+build/
+build-*/
+out/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.a
+*.lib
+*.exe
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node / UI / Tauri
+ui/node_modules/
+ui/dist/
+ui/src-tauri/target/
+
+# Simulation outputs & large binaries
+*.h5
+*.hdf5
+*.zarr/
+*.parquet
+*.vtk
+*.vtu
+experiments/**/outputs/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,516 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+
+#ifdef __CUDACC__
+#define ITM_HD __host__ __device__
+#else
+#define ITM_HD
+#endif
+
+namespace itm {
+
+inline constexpr double kGravity = 9.80665;
+inline constexpr double kPi = 3.14159265358979323846;
+inline constexpr int kMaxTabulatedStations = 64;
+
+enum class ShapeType : int32_t {
+    Circular = 0,
+    Rectangular = 1,
+    Trapezoidal = 2,
+    Tabulated = 3
+};
+
+/**
+ * Trivially copyable, GPU-compatible multi-shape conduit geometry descriptor.
+ *
+ * Supports:
+ *  - Circular (diameter D)
+ *  - Rectangular / Box (width B, height H)
+ *  - Trapezoidal (bottom width B0, height H, side slope m = dx/dy)
+ *  - Arbitrary piecewise-linear Tabulated profiles (Egg, Horseshoe, Arch, User polygon)
+ *
+ * Guarantees exact identity dI1/dh == A(h) and monotone h(A) inversion in fp64.
+ */
+struct ConduitGeometry {
+    ShapeType type = ShapeType::Circular;
+    bool closed_top = true;
+
+    // Parametric dimensions
+    double param1 = 1.0;  // Circular: D | Rect: B | Trap: B0
+    double param2 = 1.0;  // Circular: D | Rect: H | Trap: H
+    double param3 = 0.0;  // Trap: side slope m = dx/dy
+
+    // Precomputed full-section scalars
+    double height = 1.0;
+    double full_area = kPi * 0.25;
+    double full_perimeter = kPi;
+    double full_hydraulic_radius = 0.25;
+    double full_i1 = kPi * 0.125;
+
+    // Fixed-size piecewise-linear table for arbitrary shapes (GPU POD-safe)
+    int32_t n_stations = 0;
+    double eta[kMaxTabulatedStations] = {};
+    double width[kMaxTabulatedStations] = {};
+    double cum_area[kMaxTabulatedStations] = {};
+    double cum_m1[kMaxTabulatedStations] = {};
+    double cum_perim[kMaxTabulatedStations] = {};
+
+    // -------- Factory constructors (host-side) --------
+
+    static ConduitGeometry circular(double diameter) {
+        if (diameter <= 0.0) {
+            throw std::invalid_argument("Circular diameter must be positive");
+        }
+        ConduitGeometry g;
+        g.type = ShapeType::Circular;
+        g.closed_top = true;
+        g.param1 = diameter;
+        g.param2 = diameter;
+        g.height = diameter;
+        g.full_area = 0.25 * kPi * diameter * diameter;
+        g.full_perimeter = kPi * diameter;
+        g.full_hydraulic_radius = 0.25 * diameter;
+        g.full_i1 = 0.5 * diameter * g.full_area;
+        return g;
+    }
+
+    static ConduitGeometry rectangular(double width, double height, bool closed_top = true) {
+        if (width <= 0.0 || height <= 0.0) {
+            throw std::invalid_argument("Rectangular width and height must be positive");
+        }
+        ConduitGeometry g;
+        g.type = ShapeType::Rectangular;
+        g.closed_top = closed_top;
+        g.param1 = width;
+        g.param2 = height;
+        g.height = height;
+        g.full_area = width * height;
+        g.full_perimeter = closed_top ? (2.0 * (width + height)) : (width + 2.0 * height);
+        g.full_hydraulic_radius = g.full_area / g.full_perimeter;
+        g.full_i1 = 0.5 * width * height * height;
+        return g;
+    }
+
+    static ConduitGeometry trapezoidal(
+        double bottom_width, double height, double side_slope, bool closed_top = true) {
+        if (bottom_width < 0.0 || height <= 0.0 || side_slope < 0.0) {
+            throw std::invalid_argument("Invalid trapezoidal dimensions");
+        }
+        if (bottom_width == 0.0 && side_slope == 0.0) {
+            throw std::invalid_argument("Trapezoidal section has zero area");
+        }
+        ConduitGeometry g;
+        g.type = ShapeType::Trapezoidal;
+        g.closed_top = closed_top;
+        g.param1 = bottom_width;
+        g.param2 = height;
+        g.param3 = side_slope;
+        g.height = height;
+        const double top_w = bottom_width + 2.0 * side_slope * height;
+        g.full_area = (bottom_width + side_slope * height) * height;
+        const double open_p = bottom_width + 2.0 * height * std::sqrt(1.0 + side_slope * side_slope);
+        g.full_perimeter = closed_top ? (open_p + top_w) : open_p;
+        g.full_hydraulic_radius = g.full_area / g.full_perimeter;
+        g.full_i1 = 0.5 * bottom_width * height * height + (1.0 / 3.0) * side_slope * height * height * height;
+        return g;
+    }
+
+    static ConduitGeometry tabulated(
+        const double* stations_eta, const double* stations_width, int32_t count, bool closed_top = true) {
+        if (count < 2 || count > kMaxTabulatedStations) {
+            throw std::invalid_argument("Tabulated profile station count must be in [2, 64]");
+        }
+        ConduitGeometry g;
+        g.type = ShapeType::Tabulated;
+        g.closed_top = closed_top;
+        g.n_stations = count;
+
+        for (int32_t i = 0; i < count; ++i) {
+            if (stations_width[i] < 0.0) {
+                throw std::invalid_argument("Tabulated widths must be non-negative");
+            }
+            if (i > 0 && stations_eta[i] <= stations_eta[i - 1]) {
+                throw std::invalid_argument("Tabulated elevations must be strictly increasing");
+            }
+            g.eta[i] = stations_eta[i] - stations_eta[0];
+            g.width[i] = stations_width[i];
+        }
+
+        g.cum_area[0] = 0.0;
+        g.cum_m1[0] = 0.0;
+        g.cum_perim[0] = g.width[0];
+
+        for (int32_t k = 0; k < count - 1; ++k) {
+            const double d = g.eta[k + 1] - g.eta[k];
+            const double b0 = g.width[k];
+            const double b1 = g.width[k + 1];
+            const double s = (b1 - b0) / d;
+            const double dA = b0 * d + 0.5 * s * d * d;
+            const double dM1 = (g.eta[k] * b0) * d
+                             + 0.5 * (b0 + g.eta[k] * s) * d * d
+                             + (1.0 / 3.0) * s * d * d * d;
+            const double half_dw = 0.5 * (b1 - b0);
+            const double dP = 2.0 * std::sqrt(d * d + half_dw * half_dw);
+
+            g.cum_area[k + 1] = g.cum_area[k] + dA;
+            g.cum_m1[k + 1] = g.cum_m1[k] + dM1;
+            g.cum_perim[k + 1] = g.cum_perim[k] + dP;
+        }
+
+        g.height = g.eta[count - 1];
+        g.full_area = g.cum_area[count - 1];
+        if (g.full_area <= 0.0) {
+            throw std::invalid_argument("Tabulated profile must have positive full area");
+        }
+        g.full_perimeter = g.cum_perim[count - 1] + (closed_top ? g.width[count - 1] : 0.0);
+        g.full_hydraulic_radius = g.full_area / g.full_perimeter;
+        g.full_i1 = g.height * g.full_area - g.cum_m1[count - 1];
+        return g;
+    }
+
+    /**
+     * Standard municipal egg-shaped sewer profile (height H, crown radius R_top = H/3,
+     * invert radius R_bot = H/6, max width W = 2H/3).
+     */
+    static ConduitGeometry egg_shaped(double total_height, int32_t n_stations = 49) {
+        if (total_height <= 0.0) {
+            throw std::invalid_argument("Egg-shaped height must be positive");
+        }
+        n_stations = std::clamp(n_stations, 9, kMaxTabulatedStations);
+        double e[kMaxTabulatedStations];
+        double w[kMaxTabulatedStations];
+        const double r_top = total_height / 3.0;
+        const double r_bot = total_height / 6.0;
+        const double y_mid = 2.0 * total_height / 3.0;
+
+        for (int32_t i = 0; i < n_stations; ++i) {
+            const double frac = static_cast<double>(i) / static_cast<double>(n_stations - 1);
+            const double y = frac * total_height;
+            e[i] = y;
+            double half_w = 0.0;
+            if (y >= y_mid) {
+                const double dy = y - y_mid;
+                half_w = std::sqrt(std::max(0.0, r_top * r_top - dy * dy));
+            } else if (y <= r_bot) {
+                const double dy = r_bot - y;
+                half_w = std::sqrt(std::max(0.0, r_bot * r_bot - dy * dy));
+            } else {
+                // Smooth side arc connecting (r_bot, r_bot) to (y_mid, r_top)
+                const double t = (y - r_bot) / (y_mid - r_bot);
+                const double s = t * t * (3.0 - 2.0 * t);  // C1 Hermite transition
+                half_w = r_bot + (r_top - r_bot) * s;
+            }
+            w[i] = 2.0 * half_w;
+        }
+        return tabulated(e, w, n_stations, true);
+    }
+
+    /**
+     * Standard horseshoe tunnel profile (height = width = D; semicircular top arch,
+     * gently curved invert and side walls).
+     */
+    static ConduitGeometry horseshoe(double diameter, int32_t n_stations = 49) {
+        if (diameter <= 0.0) {
+            throw std::invalid_argument("Horseshoe diameter must be positive");
+        }
+        n_stations = std::clamp(n_stations, 9, kMaxTabulatedStations);
+        double e[kMaxTabulatedStations];
+        double w[kMaxTabulatedStations];
+        const double R = 0.5 * diameter;
+
+        for (int32_t i = 0; i < n_stations; ++i) {
+            const double frac = static_cast<double>(i) / static_cast<double>(n_stations - 1);
+            const double y = frac * diameter;
+            e[i] = y;
+            double half_w = 0.0;
+            if (y >= R) {
+                const double dy = y - R;
+                half_w = std::sqrt(std::max(0.0, R * R - dy * dy));
+            } else {
+                // Lower half: smooth widening from 0 at invert to R at springing line y = R
+                const double t = y / R;
+                half_w = R * std::pow(t, 0.35);
+            }
+            w[i] = 2.0 * half_w;
+        }
+        return tabulated(e, w, n_stations, true);
+    }
+
+    // -------- Device/Host Geometry Evaluations --------
+
+    ITM_HD double area_from_depth(double h) const {
+        if (h <= 0.0) return 0.0;
+        if (h >= height) return full_area;
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double cos_half = std::clamp(1.0 - 2.0 * h / D, -1.0, 1.0);
+                const double theta = 2.0 * std::acos(cos_half);
+                return 0.125 * D * D * (theta - std::sin(theta));
+            }
+            case ShapeType::Rectangular:
+                return param1 * h;
+            case ShapeType::Trapezoidal:
+                return (param1 + param3 * h) * h;
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_eta(h);
+                const double d = h - eta[k];
+                const double span = eta[k + 1] - eta[k];
+                const double s = (width[k + 1] - width[k]) / span;
+                return cum_area[k] + width[k] * d + 0.5 * s * d * d;
+            }
+        }
+        return 0.0;
+    }
+
+    ITM_HD double depth_from_area(double A) const {
+        if (A <= 0.0) return 0.0;
+        if (A >= full_area) return height;
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double target = 8.0 * A / (D * D);  // in (0, 2*pi)
+                double lo = 0.0;
+                double hi = 2.0 * kPi;
+                double theta = 0.0;
+                if (target < 1e-3) {
+                    theta = std::cbrt(6.0 * target);
+                } else if (2.0 * kPi - target < 1e-3) {
+                    theta = 2.0 * kPi - std::cbrt(6.0 * (2.0 * kPi - target));
+                } else {
+                    theta = kPi * std::sqrt(target / (2.0 * kPi)) + 0.5 * target;
+                    theta = std::clamp(theta, 1e-6, 2.0 * kPi - 1e-6);
+                }
+
+                // Safeguarded Newton-Raphson + bisection
+                for (int iter = 0; iter < 32; ++iter) {
+                    const double f = theta - std::sin(theta) - target;
+                    if (std::fabs(f) < 1e-14) break;
+                    if (f < 0.0) {
+                        lo = theta;
+                    } else {
+                        hi = theta;
+                    }
+                    const double df = 1.0 - std::cos(theta);
+                    double next = (df > 1e-14) ? (theta - f / df) : (0.5 * (lo + hi));
+                    if (next <= lo || next >= hi) {
+                        next = 0.5 * (lo + hi);
+                    }
+                    theta = next;
+                }
+                return 0.5 * D * (1.0 - std::cos(0.5 * theta));
+            }
+            case ShapeType::Rectangular:
+                return A / param1;
+            case ShapeType::Trapezoidal: {
+                const double b0 = param1;
+                const double m = param3;
+                if (m < 1e-14) return A / b0;
+                const double disc = std::max(0.0, b0 * b0 + 4.0 * m * A);
+                return (2.0 * A) / (b0 + std::sqrt(disc));
+            }
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_area(A);
+                const double dA = A - cum_area[k];
+                const double span = eta[k + 1] - eta[k];
+                const double b0 = width[k];
+                const double b1 = width[k + 1];
+                const double s = (b1 - b0) / span;
+                double d = 0.0;
+                if (std::fabs(s) < 1e-14) {
+                    d = dA / std::max(b0, 1e-15);
+                } else {
+                    const double disc = std::max(0.0, b0 * b0 + 2.0 * s * dA);
+                    const double denom = b0 + std::sqrt(disc);
+                    d = (denom > 1e-15) ? ((2.0 * dA) / denom) : 0.0;
+                }
+                return eta[k] + std::clamp(d, 0.0, span);
+            }
+        }
+        return 0.0;
+    }
+
+    ITM_HD double top_width(double h) const {
+        if (h <= 0.0) {
+            return (type == ShapeType::Rectangular) ? param1
+                 : (type == ShapeType::Trapezoidal) ? param1
+                 : (type == ShapeType::Tabulated) ? width[0]
+                 : 0.0;
+        }
+        if (h >= height) {
+            if (closed_top) return 0.0;
+            return (type == ShapeType::Rectangular) ? param1
+                 : (type == ShapeType::Trapezoidal) ? (param1 + 2.0 * param3 * height)
+                 : (type == ShapeType::Tabulated) ? width[n_stations - 1]
+                 : 0.0;
+        }
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double val = std::max(0.0, h * (D - h));
+                return 2.0 * std::sqrt(val);
+            }
+            case ShapeType::Rectangular:
+                return param1;
+            case ShapeType::Trapezoidal:
+                return param1 + 2.0 * param3 * h;
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_eta(h);
+                const double t = (h - eta[k]) / (eta[k + 1] - eta[k]);
+                return width[k] + t * (width[k + 1] - width[k]);
+            }
+        }
+        return 0.0;
+    }
+
+    ITM_HD double wetted_perimeter(double h) const {
+        if (h <= 0.0) return 0.0;
+        if (h >= height) return full_perimeter;
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double cos_half = std::clamp(1.0 - 2.0 * h / D, -1.0, 1.0);
+                const double theta = 2.0 * std::acos(cos_half);
+                return 0.5 * D * theta;
+            }
+            case ShapeType::Rectangular:
+                return param1 + 2.0 * h;
+            case ShapeType::Trapezoidal:
+                return param1 + 2.0 * h * std::sqrt(1.0 + param3 * param3);
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_eta(h);
+                const double d = h - eta[k];
+                const double span = eta[k + 1] - eta[k];
+                const double half_dw = 0.5 * (width[k + 1] - width[k]) * (d / span);
+                return cum_perim[k] + 2.0 * std::sqrt(d * d + half_dw * half_dw);
+            }
+        }
+        return 0.0;
+    }
+
+    ITM_HD double hydraulic_radius(double A) const {
+        if (A <= 1e-14) return 0.0;
+        if (A >= full_area) return full_hydraulic_radius;
+        const double h = depth_from_area(A);
+        const double P = wetted_perimeter(h);
+        return (P > 1e-14) ? (A / P) : 0.0;
+    }
+
+    /**
+     * Exact hydrostatic first-moment integral I1(h) = integral_0^h (h - eta) * b(eta) d_eta.
+     * Satisfies dI1/dh == A(h) identically.
+     */
+    ITM_HD double i1_from_depth(double h) const {
+        if (h <= 0.0) return 0.0;
+        if (h >= height) return full_i1;
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double cos_half = std::clamp(1.0 - 2.0 * h / D, -1.0, 1.0);
+                const double theta = 2.0 * std::acos(cos_half);
+                const double sin_half = std::sin(0.5 * theta);
+                const double A = 0.125 * D * D * (theta - std::sin(theta));
+                return (h - 0.5 * D) * A + (D * D * D / 12.0) * sin_half * sin_half * sin_half;
+            }
+            case ShapeType::Rectangular:
+                return 0.5 * param1 * h * h;
+            case ShapeType::Trapezoidal:
+                return 0.5 * param1 * h * h + (1.0 / 3.0) * param3 * h * h * h;
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_eta(h);
+                const double d = h - eta[k];
+                const double span = eta[k + 1] - eta[k];
+                const double b0 = width[k];
+                const double s = (width[k + 1] - b0) / span;
+                const double A = cum_area[k] + b0 * d + 0.5 * s * d * d;
+                const double M1 = cum_m1[k]
+                                + (eta[k] * b0) * d
+                                + 0.5 * (b0 + eta[k] * s) * d * d
+                                + (1.0 / 3.0) * s * d * d * d;
+                return h * A - M1;
+            }
+        }
+        return 0.0;
+    }
+
+    // -------- Unified TPA Pressure, Piezometric Depth & Wave Speed --------
+
+    ITM_HD double piezometric_depth(double A, double wave_speed_a) const {
+        if (A <= 0.0) return 0.0;
+        if (A <= full_area) return depth_from_area(A);
+        const double hp = (wave_speed_a * wave_speed_a / kGravity) * ((A - full_area) / full_area);
+        return height + hp;
+    }
+
+    ITM_HD double area_from_piezometric_depth(double y, double wave_speed_a) const {
+        if (y <= 0.0) return 0.0;
+        if (y <= height) return area_from_depth(y);
+        const double hp = y - height;
+        return full_area * (1.0 + (kGravity * hp) / (wave_speed_a * wave_speed_a));
+    }
+
+    /**
+     * Total TPA pressure force divided by density: P(A)/rho = g*I1(h) + g*Af*hp.
+     */
+    ITM_HD double pressure_force_over_rho(double A, double wave_speed_a) const {
+        if (A <= 0.0) return 0.0;
+        if (A <= full_area) {
+            const double h = depth_from_area(A);
+            return kGravity * i1_from_depth(h);
+        }
+        return kGravity * full_i1 + wave_speed_a * wave_speed_a * (A - full_area);
+    }
+
+    /**
+     * Local hyperbolic wave celerity c(A) with acoustic crown regularization.
+     */
+    ITM_HD double wave_celerity(double A, double wave_speed_a) const {
+        if (A <= 1e-14) return 0.0;
+        if (A >= full_area) return wave_speed_a;
+        const double h = depth_from_area(A);
+        const double T = top_width(h);
+        const double T_min = 1e-9 * std::sqrt(full_area);
+        const double c_grav = std::sqrt(kGravity * A / std::max(T, T_min));
+        return (c_grav < wave_speed_a) ? c_grav : wave_speed_a;
+    }
+
+private:
+    ITM_HD int32_t find_station_by_eta(double h) const {
+        int32_t lo = 0;
+        int32_t hi = n_stations - 2;
+        while (lo < hi) {
+            const int32_t mid = (lo + hi + 1) / 2;
+            if (eta[mid] <= h) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
+    }
+
+    ITM_HD int32_t find_station_by_area(double A) const {
+        int32_t lo = 0;
+        int32_t hi = n_stations - 2;
+        while (lo < hi) {
+            const int32_t mid = (lo + hi + 1) / 2;
+            if (cum_area[mid] <= A) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return lo;
+    }
+};
+
+}  // namespace itm

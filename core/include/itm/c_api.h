@@ -1,0 +1,117 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ItmSolverHandle ItmSolverHandle;
+
+typedef struct ItmSimResult {
+    double final_time;
+    int64_t total_steps;
+    double initial_volume;
+    double final_volume;
+    double cumulative_net_inflow;
+    double mass_balance_error_abs;
+    double mass_balance_error_rel;
+    double wall_time_seconds;
+    double million_cell_updates_per_sec;
+    int32_t used_gpu;
+} ItmSimResult;
+
+/* Shape types matching itm::ShapeType */
+enum {
+    ITM_SHAPE_CIRCULAR = 0,
+    ITM_SHAPE_RECTANGULAR = 1,
+    ITM_SHAPE_TRAPEZOIDAL = 2,
+    ITM_SHAPE_EGG = 3,
+    ITM_SHAPE_HORSESHOE = 4,
+    ITM_SHAPE_TABULATED = 5
+};
+
+/* Boundary types matching itm::BoundaryType */
+enum {
+    ITM_BC_TRANSMISSIVE = 0,
+    ITM_BC_REFLECTIVE_WALL = 1,
+    ITM_BC_CONSTANT_DEPTH = 2,
+    ITM_BC_CONSTANT_DISCHARGE = 3
+};
+
+int32_t itm_cuda_available(void);
+
+ItmSolverHandle* itm_solver_create(
+    int32_t shape_type,
+    double p1,
+    double p2,
+    double p3,
+    int32_t closed_top,
+    double length,
+    double slope,
+    double manning_n,
+    double wave_speed_a,
+    double cfl,
+    int32_t num_cells);
+
+ItmSolverHandle* itm_solver_create_tabulated(
+    const double* eta,
+    const double* width,
+    int32_t n_stations,
+    int32_t closed_top,
+    double length,
+    double slope,
+    double manning_n,
+    double wave_speed_a,
+    double cfl,
+    int32_t num_cells);
+
+void itm_solver_destroy(ItmSolverHandle* handle);
+
+int32_t itm_solver_set_bcs(
+    ItmSolverHandle* handle,
+    int32_t left_type,
+    double left_value,
+    int32_t right_type,
+    double right_value);
+
+int32_t itm_solver_init_uniform(ItmSolverHandle* handle, double piezometric_depth, double discharge);
+int32_t itm_solver_init_lake_at_rest(ItmSolverHandle* handle, double water_surface_elevation);
+int32_t itm_solver_init_custom(ItmSolverHandle* handle, const double* A_init, const double* Q_init, int32_t n);
+
+int32_t itm_solver_run_until(
+    ItmSolverHandle* handle,
+    double target_time,
+    int64_t max_steps,
+    int32_t prefer_gpu,
+    ItmSimResult* out_result);
+
+int32_t itm_solver_get_state(
+    const ItmSolverHandle* handle,
+    double* x_out,
+    double* z_out,
+    double* A_out,
+    double* Q_out,
+    double* y_out,
+    double* hgl_out,
+    int32_t n);
+
+/* Direct geometry query utilities for Python/GIS/UI tools */
+int32_t itm_geometry_eval(
+    int32_t shape_type,
+    double p1,
+    double p2,
+    double p3,
+    int32_t closed_top,
+    double h,
+    double wave_speed_a,
+    double* out_area,
+    double* out_top_width,
+    double* out_perimeter,
+    double* out_i1,
+    double* out_celerity,
+    double* out_roundtrip_h);
+
+#ifdef __cplusplus
+}
+#endif
