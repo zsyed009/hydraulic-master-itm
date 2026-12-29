@@ -13,10 +13,11 @@ namespace {
 
 constexpr int kBlockSize = 256;
 
-__global__ void kernel_max_wave_speed(
+__global__ void kernel_eval_primitives_and_max_speed(
     const ConduitGeometry geom,
     const double* __restrict__ A,
     const double* __restrict__ Q,
+    CellPrimitives* __restrict__ prim,
     int32_t N,
     double wave_speed_a,
     double A_dry,
@@ -28,21 +29,16 @@ __global__ void kernel_max_wave_speed(
 
     double local_max = 1e-6;
     if (idx < N) {
-        const double Ai = A[idx];
-        if (Ai > A_dry) {
-            const double ui = Q[idx] / Ai;
-            const double ci = geom.wave_celerity(Ai, wave_speed_a);
-            local_max = fabs(ui) + ci;
-        }
+        const CellPrimitives p = geom.eval_primitives(A[idx], Q[idx], wave_speed_a, A_dry);
+        prim[idx] = p;
+        local_max = fabs(p.u) + p.c;
     }
     smem[tid] = local_max;
     __syncthreads();
 
     for (int32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            if (smem[tid + stride] > smem[tid]) {
-                smem[tid] = smem[tid + stride];
-            }
+        if (tid < stride && smem[tid + stride] > smem[tid]) {
+            smem[tid] = smem[tid + stride];
         }
         __syncthreads();
     }
@@ -83,11 +79,12 @@ __device__ void device_ghost_state(
     }
 }
 
-__global__ void kernel_compute_fluxes(
+__global__ void kernel_compute_fluxes_prim(
     const ConduitGeometry geom,
     const double* __restrict__ A,
     const double* __restrict__ Q,
     const double* __restrict__ z_bed,
+    const CellPrimitives* __restrict__ prim,
     double* __restrict__ f1,
     double* __restrict__ f2_minus,
     double* __restrict__ f2_plus,
@@ -108,19 +105,25 @@ __global__ void kernel_compute_fluxes(
         double A_gL = 0.0, Q_gL = 0.0;
         device_ghost_state(geom, left_bc.type, left_bc.value, wave_speed_a,
                            A[0], Q[0], z_bed[0], z_gL, A_gL, Q_gL);
-        fl = hlls_interface_flux(geom, A_gL, Q_gL, z_gL, A[0], Q[0], z_bed[0], wave_speed_a, A_dry);
+        const CellPrimitives p_gL = geom.eval_primitives(A_gL, Q_gL, wave_speed_a, A_dry);
+        fl = hlls_interface_flux_prim(
+            geom.full_area, A_gL, Q_gL, z_gL, p_gL, A[0], Q[0], z_bed[0], prim[0],
+            p_gL.c, prim[0].c, A_dry);
     } else if (face == N) {
         const double z_gR = z_bed[N - 1] - slope * dx;
         double A_gR = 0.0, Q_gR = 0.0;
         device_ghost_state(geom, right_bc.type, right_bc.value, wave_speed_a,
                            A[N - 1], Q[N - 1], z_bed[N - 1], z_gR, A_gR, Q_gR);
-        fl = hlls_interface_flux(geom, A[N - 1], Q[N - 1], z_bed[N - 1], A_gR, Q_gR, z_gR, wave_speed_a, A_dry);
+        const CellPrimitives p_gR = geom.eval_primitives(A_gR, Q_gR, wave_speed_a, A_dry);
+        fl = hlls_interface_flux_prim(
+            geom.full_area, A[N - 1], Q[N - 1], z_bed[N - 1], prim[N - 1], A_gR, Q_gR, z_gR, p_gR,
+            prim[N - 1].c, p_gR.c, A_dry);
     } else {
-        fl = hlls_interface_flux(
-            geom,
-            A[face - 1], Q[face - 1], z_bed[face - 1],
-            A[face], Q[face], z_bed[face],
-            wave_speed_a, A_dry);
+        fl = hlls_interface_flux_prim(
+            geom.full_area,
+            A[face - 1], Q[face - 1], z_bed[face - 1], prim[face - 1],
+            A[face], Q[face], z_bed[face], prim[face],
+            prim[face - 1].c, prim[face].c, A_dry);
     }
 
     f1[face] = fl.f1;
@@ -132,6 +135,7 @@ __global__ void kernel_update_cells(
     const ConduitGeometry geom,
     const double* __restrict__ A_in,
     const double* __restrict__ Q_in,
+    const CellPrimitives* __restrict__ prim,
     const double* __restrict__ f1,
     const double* __restrict__ f2_minus,
     const double* __restrict__ f2_plus,
@@ -154,7 +158,7 @@ __global__ void kernel_update_cells(
         A_new = 0.0;
         Q_new = 0.0;
     } else if (manning_n2 > 0.0) {
-        const double Rh = geom.hydraulic_radius(A_new);
+        const double Rh = (prim[i].Rh > 1e-10) ? prim[i].Rh : geom.hydraulic_radius(A_new);
         if (Rh > 1e-10) {
             const double u_star = Q_new / A_new;
             const double denom = 1.0 + dt * kGravity * manning_n2 * fabs(u_star) / pow(Rh, 4.0 / 3.0);
@@ -202,12 +206,14 @@ SimulationStats run_pipe_cuda(
 
     double *d_A = nullptr, *d_Q = nullptr, *d_A_next = nullptr, *d_Q_next = nullptr;
     double *d_z = nullptr, *d_f1 = nullptr, *d_f2m = nullptr, *d_f2p = nullptr, *d_bmax = nullptr;
+    CellPrimitives* d_prim = nullptr;
 
     cudaMalloc(&d_A, N * sizeof(double));
     cudaMalloc(&d_Q, N * sizeof(double));
     cudaMalloc(&d_A_next, N * sizeof(double));
     cudaMalloc(&d_Q_next, N * sizeof(double));
     cudaMalloc(&d_z, N * sizeof(double));
+    cudaMalloc(&d_prim, N * sizeof(CellPrimitives));
     cudaMalloc(&d_f1, (N + 1) * sizeof(double));
     cudaMalloc(&d_f2m, (N + 1) * sizeof(double));
     cudaMalloc(&d_f2p, (N + 1) * sizeof(double));
@@ -217,6 +223,13 @@ SimulationStats run_pipe_cuda(
     cudaMemcpy(d_Q, Q_inout.data(), N * sizeof(double), cudaMemcpyHostToDevice);
     cudaMemcpy(d_z, z_host.data(), N * sizeof(double), cudaMemcpyHostToDevice);
 
+    // Conservative BC acoustic speed bound when a ConstantDepth BC exceeds crown height
+    double bc_min_speed = 1e-6;
+    if ((config.left_bc.type == BoundaryType::ConstantDepth && config.left_bc.value > config.geometry.height) ||
+        (config.right_bc.type == BoundaryType::ConstantDepth && config.right_bc.value > config.geometry.height)) {
+        bc_min_speed = config.wave_speed_a;
+    }
+
     std::vector<double> h_bmax(grid_cells);
     double time = 0.0;
     int64_t steps = 0;
@@ -224,24 +237,24 @@ SimulationStats run_pipe_cuda(
 
     const auto t0 = std::chrono::steady_clock::now();
     while (time < target_time - 1e-12 && steps < max_steps) {
-        kernel_max_wave_speed<<<grid_cells, kBlockSize>>>(
-            config.geometry, d_A, d_Q, N, config.wave_speed_a, config.dry_area_eps, d_bmax);
+        kernel_eval_primitives_and_max_speed<<<grid_cells, kBlockSize>>>(
+            config.geometry, d_A, d_Q, d_prim, N, config.wave_speed_a, config.dry_area_eps, d_bmax);
         cudaMemcpy(h_bmax.data(), d_bmax, grid_cells * sizeof(double), cudaMemcpyDeviceToHost);
 
-        double max_speed = 1e-6;
+        double max_speed = bc_min_speed;
         for (double v : h_bmax) {
             if (v > max_speed) max_speed = v;
         }
         double dt = config.cfl * dx / max_speed;
         if (time + dt > target_time) dt = target_time - time;
 
-        kernel_compute_fluxes<<<grid_faces, kBlockSize>>>(
-            config.geometry, d_A, d_Q, d_z, d_f1, d_f2m, d_f2p,
+        kernel_compute_fluxes_prim<<<grid_faces, kBlockSize>>>(
+            config.geometry, d_A, d_Q, d_z, d_prim, d_f1, d_f2m, d_f2p,
             N, dx, config.slope, config.wave_speed_a, config.dry_area_eps,
             config.left_bc, config.right_bc);
 
         kernel_update_cells<<<grid_cells, kBlockSize>>>(
-            config.geometry, d_A, d_Q, d_f1, d_f2m, d_f2p, d_A_next, d_Q_next,
+            config.geometry, d_A, d_Q, d_prim, d_f1, d_f2m, d_f2p, d_A_next, d_Q_next,
             N, dt, dx, config.manning_n * config.manning_n, config.dry_area_eps);
 
         double f1_left = 0.0, f1_right = 0.0;
@@ -261,7 +274,7 @@ SimulationStats run_pipe_cuda(
     cudaMemcpy(Q_inout.data(), d_Q, N * sizeof(double), cudaMemcpyDeviceToHost);
 
     cudaFree(d_A); cudaFree(d_Q); cudaFree(d_A_next); cudaFree(d_Q_next);
-    cudaFree(d_z); cudaFree(d_f1); cudaFree(d_f2m); cudaFree(d_f2p); cudaFree(d_bmax);
+    cudaFree(d_z); cudaFree(d_prim); cudaFree(d_f1); cudaFree(d_f2m); cudaFree(d_f2p); cudaFree(d_bmax);
 
     double final_vol = 0.0;
     for (double Ai : A_inout) final_vol += Ai * dx;
@@ -297,7 +310,6 @@ SimulationStats run_pipe_cuda(
     std::vector<double>& Q_inout,
     double target_time,
     int64_t max_steps) {
-    // Seamless deterministic CPU fallback when built without CUDA
     PipeSolver solver(config);
     solver.initialize_custom(A_inout, Q_inout);
     SimulationStats stats = solver.run_until(target_time, max_steps);

@@ -105,6 +105,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.itm_solver_set_bcs.argtypes = [c_vp, c_i32, c_d, c_i32, c_d]
     lib.itm_solver_set_bcs.restype = c_i32
 
+    lib.itm_solver_set_spatial_order.argtypes = [c_vp, c_i32]
+    lib.itm_solver_set_spatial_order.restype = c_i32
+
+    lib.itm_solver_set_pressurization_stencil.argtypes = [c_vp, c_i32]
+    lib.itm_solver_set_pressurization_stencil.restype = c_i32
+
     lib.itm_solver_init_uniform.argtypes = [c_vp, c_d, c_d]
     lib.itm_solver_init_uniform.restype = c_i32
 
@@ -245,6 +251,16 @@ class PipeSolver:
         )
         if rc != 0:
             raise RuntimeError(f"itm_solver_set_bcs failed with code {rc}")
+
+    def set_spatial_order(self, order: int) -> None:
+        rc = _lib().itm_solver_set_spatial_order(self._handle, int(order))
+        if rc != 0:
+            raise RuntimeError(f"itm_solver_set_spatial_order failed with code {rc}")
+
+    def set_pressurization_stencil(self, ns: int) -> None:
+        rc = _lib().itm_solver_set_pressurization_stencil(self._handle, int(ns))
+        if rc != 0:
+            raise RuntimeError(f"itm_solver_set_pressurization_stencil failed with code {rc}")
 
     def init_uniform(self, piezometric_depth: float, discharge: float) -> None:
         rc = _lib().itm_solver_init_uniform(self._handle, piezometric_depth, discharge)

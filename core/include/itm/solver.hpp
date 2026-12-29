@@ -10,7 +10,7 @@ namespace itm {
 
 enum class BoundaryType : int32_t {
     Transmissive = 0,       // Zero-gradient open outflow
-    ReflectiveWall = 1,     // Closed valve / dead end (Q_ghost = -Q_int, A_ghost = A_int)
+    ReflectiveWall = 1,     // Closed valve / dead end (Q_ghost = -Q_int, HGL-preserving A_ghost)
     ConstantDepth = 2,      // Fixed piezometric depth y = value (free-surface or pressurized)
     ConstantDischarge = 3   // Fixed discharge Q = value
 };
@@ -29,6 +29,8 @@ struct PipeConfig {
     double cfl = 0.8;               // CFL number in (0, 1)
     double dry_area_eps = 1e-10;    // Dry-bed area threshold (m^2)
     int32_t num_cells = 100;        // Number of finite-volume cells
+    int32_t spatial_order = 1;      // 1 = 1st-order HLLS, 2 = 2nd-order well-balanced MUSCL + SSP-RK2
+    int32_t pressurization_stencil = 4;  // Malekpour-Karney / Khani (2020) NS stencil half-width (0 = off)
     bool use_gpu = false;           // Request CUDA backend when compiled with ITM_ENABLE_CUDA
     BoundaryCondition left_bc{};
     BoundaryCondition right_bc{};
@@ -70,23 +72,16 @@ public:
 
     void set_left_bc(const BoundaryCondition& bc) { config_.left_bc = bc; }
     void set_right_bc(const BoundaryCondition& bc) { config_.right_bc = bc; }
+    void set_spatial_order(int32_t order);
+    void set_pressurization_stencil(int32_t ns) { config_.pressurization_stencil = (ns < 0) ? 0 : ns; }
 
-    /**
-     * Advance the transient solution until target_time.
-     */
     SimulationStats run_until(double target_time, int64_t max_steps = 10000000);
-
-    /**
-     * Execute a single CFL-adaptive explicit FVM step (capped by dt_max if positive).
-     * Returns actual dt taken.
-     */
     double step(double dt_max = -1.0);
 
     const PipeConfig& config() const { return config_; }
     const PipeStateSoA& state() const { return state_; }
     double dx() const { return dx_; }
 
-    // Derived engineering outputs
     std::vector<double> piezometric_depths() const;
     std::vector<double> hydraulic_grade_line() const;
     std::vector<double> velocities() const;
@@ -98,11 +93,33 @@ private:
         double A_int, double Q_int, double z_int, double z_ghost,
         double& A_ghost, double& Q_ghost) const;
 
+    // Fused primitive evaluation pass + max wave speed (including boundary ghosts)
+    double evaluate_primitives_and_max_speed(
+        const std::vector<double>& A_in,
+        const std::vector<double>& Q_in,
+        double& A_gL, double& Q_gL, CellPrimitives& p_gL,
+        double& A_gR, double& Q_gR, CellPrimitives& p_gR);
+
+    // Single Euler hyperbolic + semi-implicit friction stage from (A_in, Q_in) -> (A_out, Q_out)
+    void euler_stage(
+        const std::vector<double>& A_in,
+        const std::vector<double>& Q_in,
+        double A_gL, double Q_gL, const CellPrimitives& p_gL,
+        double A_gR, double Q_gR, const CellPrimitives& p_gR,
+        double dt,
+        std::vector<double>& A_out,
+        std::vector<double>& Q_out,
+        double& net_boundary_inflow);
+
     PipeConfig config_;
     double dx_ = 1.0;
     PipeStateSoA state_;
 
-    // Reusable scratch buffers (SoA) to avoid per-step heap allocations
+    // Reusable SoA scratch buffers (zero per-step heap allocation)
+    std::vector<CellPrimitives> prim_;
+    std::vector<double> omega_;
+    std::vector<double> A_stage1_;
+    std::vector<double> Q_stage1_;
     std::vector<double> A_next_;
     std::vector<double> Q_next_;
     std::vector<double> f1_;

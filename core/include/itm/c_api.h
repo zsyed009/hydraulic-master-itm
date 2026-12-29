@@ -75,6 +75,9 @@ int32_t itm_solver_set_bcs(
     int32_t right_type,
     double right_value);
 
+int32_t itm_solver_set_spatial_order(ItmSolverHandle* handle, int32_t order);
+int32_t itm_solver_set_pressurization_stencil(ItmSolverHandle* handle, int32_t ns);
+
 int32_t itm_solver_init_uniform(ItmSolverHandle* handle, double piezometric_depth, double discharge);
 int32_t itm_solver_init_lake_at_rest(ItmSolverHandle* handle, double water_surface_elevation);
 int32_t itm_solver_init_custom(ItmSolverHandle* handle, const double* A_init, const double* Q_init, int32_t n);

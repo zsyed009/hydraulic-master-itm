@@ -1,5 +1,7 @@
 #pragma once
 
+#include "itm/circular_lut.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +18,15 @@ namespace itm {
 inline constexpr double kGravity = 9.80665;
 inline constexpr double kPi = 3.14159265358979323846;
 inline constexpr int kMaxTabulatedStations = 64;
+
+struct CellPrimitives {
+    double u = 0.0;        // Velocity Q/A (m/s)
+    double y = 0.0;        // Piezometric depth h + hp (m)
+    double P = 0.0;        // Pressure force / rho = g*I1 + g*Af*hp (m^4/s^2)
+    double c = 0.0;        // Hyperbolic wave celerity (m/s)
+    double Rh = 0.0;       // Hydraulic radius (m)
+    bool pressurized = false;
+};
 
 enum class ShapeType : int32_t {
     Circular = 0,
@@ -275,36 +286,18 @@ struct ConduitGeometry {
         switch (type) {
             case ShapeType::Circular: {
                 const double D = param1;
-                const double target = 8.0 * A / (D * D);  // in (0, 2*pi)
-                double lo = 0.0;
-                double hi = 2.0 * kPi;
-                double theta = 0.0;
-                if (target < 1e-3) {
-                    theta = std::cbrt(6.0 * target);
-                } else if (2.0 * kPi - target < 1e-3) {
-                    theta = 2.0 * kPi - std::cbrt(6.0 * (2.0 * kPi - target));
+                const double tau = 8.0 * A / (D * D);  // in (0, 2*pi)
+                if (tau <= kPi) {
+                    const double th = detail::solve_circular_theta_half(tau);
+                    const double sh = std::sin(0.5 * th);
+                    const double ch = std::cos(0.5 * th);
+                    return 0.5 * D * (sh * sh) / (1.0 + ch);
                 } else {
-                    theta = kPi * std::sqrt(target / (2.0 * kPi)) + 0.5 * target;
-                    theta = std::clamp(theta, 1e-6, 2.0 * kPi - 1e-6);
+                    const double th_c = detail::solve_circular_theta_half(2.0 * kPi - tau);
+                    const double sh = std::sin(0.5 * th_c);
+                    const double ch = std::cos(0.5 * th_c);
+                    return D * (1.0 - 0.5 * (sh * sh) / (1.0 + ch));
                 }
-
-                // Safeguarded Newton-Raphson + bisection
-                for (int iter = 0; iter < 32; ++iter) {
-                    const double f = theta - std::sin(theta) - target;
-                    if (std::fabs(f) < 1e-14) break;
-                    if (f < 0.0) {
-                        lo = theta;
-                    } else {
-                        hi = theta;
-                    }
-                    const double df = 1.0 - std::cos(theta);
-                    double next = (df > 1e-14) ? (theta - f / df) : (0.5 * (lo + hi));
-                    if (next <= lo || next >= hi) {
-                        next = 0.5 * (lo + hi);
-                    }
-                    theta = next;
-                }
-                return 0.5 * D * (1.0 - std::cos(0.5 * theta));
             }
             case ShapeType::Rectangular:
                 return A / param1;
@@ -481,6 +474,121 @@ struct ConduitGeometry {
         const double T_min = 1e-9 * std::sqrt(full_area);
         const double c_grav = std::sqrt(kGravity * A / std::max(T, T_min));
         return (c_grav < wave_speed_a) ? c_grav : wave_speed_a;
+    }
+
+    /**
+     * Fused single-pass primitive state evaluator.
+     * Computes (u, y, P, c, Rh, pressurized) with ONE geometry inversion per cell
+     * (zero redundant acos/Newton/binary-search calls on CPU or GPU).
+     */
+    ITM_HD CellPrimitives eval_primitives(
+        double A, double Q, double wave_speed_a, double A_dry) const {
+
+        CellPrimitives p{};
+        if (A <= A_dry) {
+            return p;
+        }
+        p.u = Q / A;
+
+        if (A >= full_area) {
+            const double dA = A - full_area;
+            const double a2 = wave_speed_a * wave_speed_a;
+            const double hp = (a2 / kGravity) * (dA / full_area);
+            p.y = height + hp;
+            p.P = kGravity * full_i1 + a2 * dA;
+            p.c = wave_speed_a;
+            p.Rh = full_hydraulic_radius;
+            p.pressurized = true;
+            return p;
+        }
+
+        const double T_min = 1e-9 * std::sqrt(full_area);
+        double h = 0.0;
+        double T = 0.0;
+        double Pw = 0.0;
+        double I1 = 0.0;
+
+        switch (type) {
+            case ShapeType::Circular: {
+                const double D = param1;
+                const double tau = 8.0 * A / (D * D);
+                double theta = 0.0;
+                double sh = 0.0;
+                if (tau <= kPi) {
+                    theta = detail::solve_circular_theta_half(tau);
+                    sh = std::sin(0.5 * theta);
+                    const double ch = std::cos(0.5 * theta);
+                    h = 0.5 * D * (sh * sh) / (1.0 + ch);
+                } else {
+                    const double th_c = detail::solve_circular_theta_half(2.0 * kPi - tau);
+                    theta = 2.0 * kPi - th_c;
+                    sh = std::sin(0.5 * th_c);
+                    const double ch = std::cos(0.5 * th_c);
+                    h = D * (1.0 - 0.5 * (sh * sh) / (1.0 + ch));
+                }
+                T = D * sh;
+                Pw = 0.5 * D * theta;
+                I1 = (h - 0.5 * D) * A + (D * D * D / 12.0) * sh * sh * sh;
+                break;
+            }
+            case ShapeType::Rectangular: {
+                const double B = param1;
+                h = A / B;
+                T = B;
+                Pw = B + 2.0 * h;
+                I1 = 0.5 * B * h * h;
+                break;
+            }
+            case ShapeType::Trapezoidal: {
+                const double b0 = param1;
+                const double m = param3;
+                if (m < 1e-14) {
+                    h = A / b0;
+                } else {
+                    const double disc = std::max(0.0, b0 * b0 + 4.0 * m * A);
+                    h = (2.0 * A) / (b0 + std::sqrt(disc));
+                }
+                T = b0 + 2.0 * m * h;
+                Pw = b0 + 2.0 * h * std::sqrt(1.0 + m * m);
+                I1 = 0.5 * b0 * h * h + (1.0 / 3.0) * m * h * h * h;
+                break;
+            }
+            case ShapeType::Tabulated: {
+                const int32_t k = find_station_by_area(A);
+                const double dA = A - cum_area[k];
+                const double span = eta[k + 1] - eta[k];
+                const double b0 = width[k];
+                const double b1 = width[k + 1];
+                const double s = (b1 - b0) / span;
+                double d = 0.0;
+                if (std::fabs(s) < 1e-14) {
+                    d = dA / std::max(b0, 1e-15);
+                } else {
+                    const double disc = std::max(0.0, b0 * b0 + 2.0 * s * dA);
+                    const double denom = b0 + std::sqrt(disc);
+                    d = (denom > 1e-15) ? ((2.0 * dA) / denom) : 0.0;
+                }
+                d = std::clamp(d, 0.0, span);
+                h = eta[k] + d;
+                T = b0 + s * d;
+                const double half_dw = 0.5 * (b1 - b0) * (d / span);
+                Pw = cum_perim[k] + 2.0 * std::sqrt(d * d + half_dw * half_dw);
+                const double M1 = cum_m1[k]
+                                + (eta[k] * b0) * d
+                                + 0.5 * (b0 + eta[k] * s) * d * d
+                                + (1.0 / 3.0) * s * d * d * d;
+                I1 = h * A - M1;
+                break;
+            }
+        }
+
+        p.y = h;
+        p.P = kGravity * I1;
+        const double c_grav = std::sqrt(kGravity * A / std::max(T, T_min));
+        p.c = (c_grav < wave_speed_a) ? c_grav : wave_speed_a;
+        p.Rh = (Pw > 1e-14) ? (A / Pw) : 0.0;
+        p.pressurized = false;
+        return p;
     }
 
 private:

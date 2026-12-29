@@ -152,6 +152,36 @@ int main() {
     // Mixed-flow (part free-surface, part pressurized) sloped pipe at rest
     test_lake_at_rest("Sloped Circular Mixed-Flow Rest", itm::ConduitGeometry::circular(1.0), 0.01, 1.4);
 
+    // 2nd-order well-balanced MUSCL + SSP-RK2 sloped lake-at-rest check
+    {
+        itm::PipeConfig cfg;
+        cfg.geometry = itm::ConduitGeometry::circular(1.2);
+        cfg.length = 100.0;
+        cfg.slope = 0.005;
+        cfg.manning_n = 0.013;
+        cfg.wave_speed_a = 1000.0;
+        cfg.cfl = 0.5;
+        cfg.num_cells = 100;
+        cfg.spatial_order = 2;
+        cfg.left_bc = {itm::BoundaryType::ReflectiveWall, 0.0};
+        cfg.right_bc = {itm::BoundaryType::ReflectiveWall, 0.0};
+        itm::PipeSolver solver(cfg);
+        solver.initialize_lake_at_rest(0.9);
+        const auto stats = solver.run_until(2.0);
+        const auto& st = solver.state();
+        const auto hgl = solver.hydraulic_grade_line();
+        double max_u = 0.0, max_hgl_err = 0.0;
+        for (int i = 0; i < cfg.num_cells; ++i) {
+            if (st.A[i] > cfg.dry_area_eps) {
+                max_u = std::max(max_u, std::fabs(st.Q[i] / st.A[i]));
+                max_hgl_err = std::max(max_hgl_err, std::fabs(hgl[i] - 0.9));
+            }
+        }
+        expect_near(max_u, 0.0, 1e-12, "2nd-Order MUSCL Sloped Circular Rest max |u|");
+        expect_near(max_hgl_err, 0.0, 1e-12, "2nd-Order MUSCL Sloped Circular Rest max |HGL - WSE|");
+        expect_near(stats.mass_balance_error_rel, 0.0, 1e-12, "2nd-Order MUSCL Sloped Circular Rest mass");
+    }
+
     test_joukowsky_water_hammer();
     test_c_api_smoke();
 

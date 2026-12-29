@@ -8,27 +8,29 @@
 namespace itm {
 
 struct InterfaceFlux {
-    double f1 = 0.0;       // Continuity flux (identical for left & right cells -> exact mass conservation)
+    double f1 = 0.0;       // Continuity flux (single-valued -> exact mass conservation)
     double f2_minus = 0.0; // Momentum flux entering left cell's right face
     double f2_plus = 0.0;  // Momentum flux entering right cell's left face
 };
 
 /**
- * Well-balanced HLLS (Harten-Lax-Leer with Source term) Riemann flux for the unified
- * 1D Two-Component Pressure Approach (TPA) across arbitrary conduit shapes.
+ * Fast, precomputed-primitive well-balanced HLLS Riemann flux for unified 1D TPA.
  *
- * Properties:
- *  - Exact global mass conservation (f1 is single-valued across interface)
- *  - Exact C-property (lake-at-rest stationarity) on sloped pipes for ALL conduit shapes
- *    and across free-surface, mixed, and pressurized regimes
- *  - Exact wet-dry shore stationarity when water elevation lies below adjacent dry invert
- *  - Identical code path on CPU (OpenMP) and NVIDIA GPU (CUDA)
+ * Key properties:
+ *  - Zero geometry inversions inside the interface loop (reads precomputed CellPrimitives)
+ *  - Physically decoupled mixed-flow wave speeds: prevents acoustic speed `a` on a
+ *    pressurized cell from injecting unphysical O(a * dQ) momentum blasts into an
+ *    adjacent free-surface cell while preserving exact Rankine-Hugoniot bore speed
+ *  - CFL-stabilized pressure-consistent continuity jump (exact C-property for all shapes
+ *    and all flow regimes including sloped mixed-flow rest)
+ *  - Exact global mass conservation (f1_minus == f1_plus == f1)
  */
-ITM_HD inline InterfaceFlux hlls_interface_flux(
-    const ConduitGeometry& geom,
-    double A_L, double Q_L, double z_L,
-    double A_R, double Q_R, double z_R,
-    double wave_speed_a,
+ITM_HD inline InterfaceFlux hlls_interface_flux_prim(
+    double full_area,
+    double A_L, double Q_L, double z_L, const CellPrimitives& pL,
+    double A_R, double Q_R, double z_R, const CellPrimitives& pR,
+    double omega_L,
+    double omega_R,
     double A_dry) {
 
     InterfaceFlux out{};
@@ -39,16 +41,16 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
         return out;
     }
 
-    const double u_L = dry_L ? 0.0 : (Q_L / A_L);
-    const double u_R = dry_R ? 0.0 : (Q_R / A_R);
-    const double c_L = dry_L ? 0.0 : geom.wave_celerity(A_L, wave_speed_a);
-    const double c_R = dry_R ? 0.0 : geom.wave_celerity(A_R, wave_speed_a);
-
-    const double y_L = dry_L ? 0.0 : geom.piezometric_depth(A_L, wave_speed_a);
-    const double y_R = dry_R ? 0.0 : geom.piezometric_depth(A_R, wave_speed_a);
-
-    const double P_L = dry_L ? 0.0 : geom.pressure_force_over_rho(A_L, wave_speed_a);
-    const double P_R = dry_R ? 0.0 : geom.pressure_force_over_rho(A_R, wave_speed_a);
+    const double u_L = dry_L ? 0.0 : pL.u;
+    const double u_R = dry_R ? 0.0 : pR.u;
+    const double c_L = dry_L ? 0.0 : pL.c;
+    const double c_R = dry_R ? 0.0 : pR.c;
+    const double w_L = dry_L ? 0.0 : omega_L;
+    const double w_R = dry_R ? 0.0 : omega_R;
+    const double y_L = dry_L ? 0.0 : pL.y;
+    const double y_R = dry_R ? 0.0 : pR.y;
+    const double P_L = dry_L ? 0.0 : pL.P;
+    const double P_R = dry_R ? 0.0 : pR.P;
 
     const double F2_L = dry_L ? 0.0 : (Q_L * u_L + P_L);
     const double F2_R = dry_R ? 0.0 : (Q_R * u_R + P_R);
@@ -56,7 +58,6 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
     const double dz = z_R - z_L;
     double dz_eff = dz;
 
-    // Wave speed estimates (Toro dry-bed rarefaction bounds + Davis wet-wet bounds)
     double S_L = 0.0;
     double S_R = 0.0;
     if (dry_L) {
@@ -72,8 +73,8 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
             dz_eff = y_L;
         }
     } else {
-        S_L = (u_L - c_L < u_R - c_R) ? (u_L - c_L) : (u_R - c_R);
-        S_R = (u_L + c_L > u_R + c_R) ? (u_L + c_L) : (u_R + c_R);
+        S_L = (u_L - w_L < u_R - w_R) ? (u_L - w_L) : (u_R - w_R);
+        S_R = (u_L + w_L > u_R + w_R) ? (u_L + w_L) : (u_R + w_R);
     }
 
     // Exact shape-general mean-value bed-slope source term S2_bar
@@ -82,8 +83,8 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
     if (std::fabs(dy) > 1e-12) {
         A_eq = (P_R - P_L) / (kGravity * dy);
     } else {
-        const double A_hyd_L = (A_L < geom.full_area) ? A_L : geom.full_area;
-        const double A_hyd_R = (A_R < geom.full_area) ? A_R : geom.full_area;
+        const double A_hyd_L = (A_L < full_area) ? A_L : full_area;
+        const double A_hyd_R = (A_R < full_area) ? A_R : full_area;
         A_eq = 0.5 * (A_hyd_L + A_hyd_R);
     }
     const double S2_bar = -kGravity * A_eq * dz_eff;
@@ -111,11 +112,10 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
 
     double delta_A_eff = 0.0;
     if (dry_L || dry_R) {
-        // Exact wet-dry shore rest when dP_net == 0; standard HLL dry-bed dissipation when dynamic
         if (std::fabs(dP_net) <= 1e-14 * (P_L + P_R + 1.0)) {
             delta_A_eff = 0.0;
         } else {
-            double c_ref_sq = (c_L > c_R) ? (c_L * c_L) : (c_R * c_R);
+            const double c_ref_sq = (c_L > c_R) ? (c_L * c_L) : (c_R * c_R);
             const double delta_A_S = (c_ref_sq > 1e-12) ? (S2_bar / c_ref_sq) : 0.0;
             delta_A_eff = dA - delta_A_S;
         }
@@ -130,13 +130,50 @@ ITM_HD inline InterfaceFlux hlls_interface_flux(
         delta_A_eff = (c_stab_sq > 1e-12) ? (dP_net / c_stab_sq) : 0.0;
     }
 
-    out.f1 = (S_R * (dry_L ? 0.0 : Q_L) - S_L * (dry_R ? 0.0 : Q_R)
-            + S_L * S_R * delta_A_eff) * inv_denom;
+    const double qL_eff = dry_L ? 0.0 : Q_L;
+    const double qR_eff = dry_R ? 0.0 : Q_R;
+    out.f1 = (S_R * qL_eff - S_L * qR_eff + S_L * S_R * delta_A_eff) * inv_denom;
 
-    const double f2_hll = (S_R * F2_L - S_L * F2_R + S_L * S_R * ((dry_R ? 0.0 : Q_R) - (dry_L ? 0.0 : Q_L))) * inv_denom;
+    // Harmonic acoustic-impedance matching on momentum dissipation at mixed-flow interfaces:
+    // prevents pressurized acoustic speed `a` from injecting unphysical O(a * dQ) momentum
+    // impulses into adjacent free-surface cells while remaining exact in pure regimes.
+    double q_diss_coeff = S_L * S_R * inv_denom;
+    if (!dry_L && !dry_R && (pL.pressurized != pR.pressurized)) {
+        const double w_harm = (w_L * w_R) / (w_L + w_R + 1e-15);
+        const double max_diss = -w_harm;
+        if (q_diss_coeff < max_diss) {
+            q_diss_coeff = max_diss;
+        }
+    }
+
+    const double f2_hll = (S_R * F2_L - S_L * F2_R) * inv_denom + q_diss_coeff * (qR_eff - qL_eff);
     out.f2_minus = f2_hll + S_L * S2_bar * inv_denom;
     out.f2_plus = f2_hll + S_R * S2_bar * inv_denom;
     return out;
+}
+
+/**
+ * Convenience wrapper computing primitives on-the-fly (for standalone unit tests / BCs).
+ */
+ITM_HD inline InterfaceFlux hlls_interface_flux(
+    const ConduitGeometry& geom,
+    double A_L, double Q_L, double z_L,
+    double A_R, double Q_R, double z_R,
+    double wave_speed_a,
+    double A_dry) {
+
+    const CellPrimitives pL = geom.eval_primitives(A_L, Q_L, wave_speed_a, A_dry);
+    const CellPrimitives pR = geom.eval_primitives(A_R, Q_R, wave_speed_a, A_dry);
+    return hlls_interface_flux_prim(
+        geom.full_area, A_L, Q_L, z_L, pL, A_R, Q_R, z_R, pR, pL.c, pR.c, A_dry);
+}
+
+/**
+ * TVD Minmod slope limiter for 2nd-order MUSCL reconstruction.
+ */
+ITM_HD inline double minmod(double a, double b) {
+    if (a * b <= 0.0) return 0.0;
+    return (std::fabs(a) < std::fabs(b)) ? a : b;
 }
 
 }  // namespace itm

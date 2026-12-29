@@ -114,6 +114,22 @@ int32_t itm_solver_set_bcs(
     return 0;
 }
 
+int32_t itm_solver_set_spatial_order(ItmSolverHandle* handle, int32_t order) {
+    if (!handle || !handle->solver) return -1;
+    try {
+        handle->solver->set_spatial_order(order);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+int32_t itm_solver_set_pressurization_stencil(ItmSolverHandle* handle, int32_t ns) {
+    if (!handle || !handle->solver) return -1;
+    handle->solver->set_pressurization_stencil(ns);
+    return 0;
+}
+
 int32_t itm_solver_init_uniform(ItmSolverHandle* handle, double piezometric_depth, double discharge) {
     if (!handle || !handle->solver) return -1;
     try {
