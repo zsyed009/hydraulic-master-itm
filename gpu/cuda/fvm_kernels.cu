@@ -15,6 +15,7 @@ constexpr int kBlockSize = 256;
 
 __global__ void kernel_eval_primitives_and_max_speed(
     const ConduitGeometry geom,
+    const CavitationConfig cav,
     const double* __restrict__ A,
     const double* __restrict__ Q,
     CellPrimitives* __restrict__ prim,
@@ -29,7 +30,7 @@ __global__ void kernel_eval_primitives_and_max_speed(
 
     double local_max = 1e-6;
     if (idx < N) {
-        const CellPrimitives p = geom.eval_primitives(A[idx], Q[idx], wave_speed_a, A_dry);
+        const CellPrimitives p = geom.eval_primitives_cav(A[idx], Q[idx], wave_speed_a, A_dry, cav);
         prim[idx] = p;
         local_max = fabs(p.u) + p.c;
     }
@@ -50,28 +51,33 @@ __global__ void kernel_eval_primitives_and_max_speed(
 
 __device__ void device_ghost_state(
     const ConduitGeometry& geom,
+    const CavitationConfig& cav,
     BoundaryType type,
     double bc_val,
     double wave_speed_a,
     double A_int, double Q_int, double z_int, double z_ghost,
     double& A_ghost, double& Q_ghost) {
 
+    const bool sealed = (cav.model != CavitationModel::NoneVentilated);
     switch (type) {
         case BoundaryType::Transmissive:
             A_ghost = A_int;
             Q_ghost = Q_int;
             break;
         case BoundaryType::ReflectiveWall: {
-            const double y_int = geom.piezometric_depth(A_int, wave_speed_a);
-            const double y_ghost = fmax(0.0, y_int + (z_int - z_ghost));
-            A_ghost = geom.area_from_piezometric_depth(y_ghost, wave_speed_a);
+            const double y_int = geom.piezometric_depth_cav(A_int, wave_speed_a, cav);
+            double y_ghost = y_int + (z_int - z_ghost);
+            if (!sealed) y_ghost = fmax(0.0, y_ghost);
+            A_ghost = geom.area_from_piezometric_depth_cav(y_ghost, wave_speed_a, cav);
             Q_ghost = -Q_int;
             break;
         }
-        case BoundaryType::ConstantDepth:
-            A_ghost = geom.area_from_piezometric_depth(fmax(0.0, bc_val), wave_speed_a);
+        case BoundaryType::ConstantDepth: {
+            const double y_bc = sealed ? bc_val : fmax(0.0, bc_val);
+            A_ghost = geom.area_from_piezometric_depth_cav(y_bc, wave_speed_a, cav);
             Q_ghost = Q_int;
             break;
+        }
         case BoundaryType::ConstantDischarge:
             A_ghost = A_int;
             Q_ghost = bc_val;
@@ -81,6 +87,7 @@ __device__ void device_ghost_state(
 
 __global__ void kernel_compute_fluxes_prim(
     const ConduitGeometry geom,
+    const CavitationConfig cav,
     const double* __restrict__ A,
     const double* __restrict__ Q,
     const double* __restrict__ z_bed,
@@ -103,18 +110,18 @@ __global__ void kernel_compute_fluxes_prim(
     if (face == 0) {
         const double z_gL = z_bed[0] + slope * dx;
         double A_gL = 0.0, Q_gL = 0.0;
-        device_ghost_state(geom, left_bc.type, left_bc.value, wave_speed_a,
+        device_ghost_state(geom, cav, left_bc.type, left_bc.value, wave_speed_a,
                            A[0], Q[0], z_bed[0], z_gL, A_gL, Q_gL);
-        const CellPrimitives p_gL = geom.eval_primitives(A_gL, Q_gL, wave_speed_a, A_dry);
+        const CellPrimitives p_gL = geom.eval_primitives_cav(A_gL, Q_gL, wave_speed_a, A_dry, cav);
         fl = hlls_interface_flux_prim(
             geom.full_area, A_gL, Q_gL, z_gL, p_gL, A[0], Q[0], z_bed[0], prim[0],
             p_gL.c, prim[0].c, A_dry);
     } else if (face == N) {
         const double z_gR = z_bed[N - 1] - slope * dx;
         double A_gR = 0.0, Q_gR = 0.0;
-        device_ghost_state(geom, right_bc.type, right_bc.value, wave_speed_a,
+        device_ghost_state(geom, cav, right_bc.type, right_bc.value, wave_speed_a,
                            A[N - 1], Q[N - 1], z_bed[N - 1], z_gR, A_gR, Q_gR);
-        const CellPrimitives p_gR = geom.eval_primitives(A_gR, Q_gR, wave_speed_a, A_dry);
+        const CellPrimitives p_gR = geom.eval_primitives_cav(A_gR, Q_gR, wave_speed_a, A_dry, cav);
         fl = hlls_interface_flux_prim(
             geom.full_area, A[N - 1], Q[N - 1], z_bed[N - 1], prim[N - 1], A_gR, Q_gR, z_gR, p_gR,
             prim[N - 1].c, p_gR.c, A_dry);
@@ -235,10 +242,11 @@ SimulationStats run_pipe_cuda(
     int64_t steps = 0;
     double cum_net_inflow = 0.0;
 
+    const double eff_dry = std::min(config.dry_area_eps, 1e-8 * config.geometry.full_area);
     const auto t0 = std::chrono::steady_clock::now();
     while (time < target_time - 1e-12 && steps < max_steps) {
         kernel_eval_primitives_and_max_speed<<<grid_cells, kBlockSize>>>(
-            config.geometry, d_A, d_Q, d_prim, N, config.wave_speed_a, config.dry_area_eps, d_bmax);
+            config.geometry, config.cavitation, d_A, d_Q, d_prim, N, config.wave_speed_a, eff_dry, d_bmax);
         cudaMemcpy(h_bmax.data(), d_bmax, grid_cells * sizeof(double), cudaMemcpyDeviceToHost);
 
         double max_speed = bc_min_speed;
@@ -249,13 +257,13 @@ SimulationStats run_pipe_cuda(
         if (time + dt > target_time) dt = target_time - time;
 
         kernel_compute_fluxes_prim<<<grid_faces, kBlockSize>>>(
-            config.geometry, d_A, d_Q, d_z, d_prim, d_f1, d_f2m, d_f2p,
-            N, dx, config.slope, config.wave_speed_a, config.dry_area_eps,
+            config.geometry, config.cavitation, d_A, d_Q, d_z, d_prim, d_f1, d_f2m, d_f2p,
+            N, dx, config.slope, config.wave_speed_a, eff_dry,
             config.left_bc, config.right_bc);
 
         kernel_update_cells<<<grid_cells, kBlockSize>>>(
             config.geometry, d_A, d_Q, d_prim, d_f1, d_f2m, d_f2p, d_A_next, d_Q_next,
-            N, dt, dx, config.manning_n * config.manning_n, config.dry_area_eps);
+            N, dt, dx, config.manning_n * config.manning_n, eff_dry);
 
         double f1_left = 0.0, f1_right = 0.0;
         cudaMemcpy(&f1_left, d_f1, sizeof(double), cudaMemcpyDeviceToHost);

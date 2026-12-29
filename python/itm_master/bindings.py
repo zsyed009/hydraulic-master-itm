@@ -26,6 +26,11 @@ class BoundaryType(IntEnum):
     CONSTANT_DISCHARGE = 3
 
 
+class CavitationModel(IntEnum):
+    NONE_VENTILATED = 0
+    BAROTROPIC_HEM = 1
+
+
 class _ItmSimResult(ctypes.Structure):
     _fields_ = [
         ("final_time", ctypes.c_double),
@@ -37,6 +42,10 @@ class _ItmSimResult(ctypes.Structure):
         ("mass_balance_error_rel", ctypes.c_double),
         ("wall_time_seconds", ctypes.c_double),
         ("million_cell_updates_per_sec", ctypes.c_double),
+        ("peak_head_ever", ctypes.c_double),
+        ("min_head_ever", ctypes.c_double),
+        ("max_vapor_fraction_ever", ctypes.c_double),
+        ("max_cavity_volume_ever", ctypes.c_double),
         ("used_gpu", ctypes.c_int32),
     ]
 
@@ -52,6 +61,10 @@ class SimResult:
     mass_balance_error_rel: float
     wall_time_seconds: float
     million_cell_updates_per_sec: float
+    peak_head_ever: float
+    min_head_ever: float
+    max_vapor_fraction_ever: float
+    max_cavity_volume_ever: float
     used_gpu: bool
 
 
@@ -111,6 +124,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.itm_solver_set_pressurization_stencil.argtypes = [c_vp, c_i32]
     lib.itm_solver_set_pressurization_stencil.restype = c_i32
 
+    lib.itm_solver_set_cavitation.argtypes = [c_vp, c_i32, c_d, c_d]
+    lib.itm_solver_set_cavitation.restype = c_i32
+
     lib.itm_solver_init_uniform.argtypes = [c_vp, c_d, c_d]
     lib.itm_solver_init_uniform.restype = c_i32
 
@@ -125,6 +141,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.itm_solver_get_state.argtypes = [c_vp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_i32]
     lib.itm_solver_get_state.restype = c_i32
+
+    lib.itm_solver_get_vapor_fractions.argtypes = [c_vp, c_dp, c_i32]
+    lib.itm_solver_get_vapor_fractions.restype = c_i32
 
     lib.itm_geometry_eval.argtypes = [
         c_i32, c_d, c_d, c_d, c_i32, c_d, c_d,
@@ -180,7 +199,7 @@ def eval_geometry(
 
 
 class PipeSolver:
-    """High-level Python interface to the compiled C++20/CUDA HLLS-TPA pipe solver."""
+    """High-level Python interface to the compiled C++20/CUDA HLLS-TPA & HEM-Cavitation solver."""
 
     def __init__(
         self,
@@ -262,6 +281,18 @@ class PipeSolver:
         if rc != 0:
             raise RuntimeError(f"itm_solver_set_pressurization_stencil failed with code {rc}")
 
+    def set_cavitation(
+        self,
+        model: CavitationModel = CavitationModel.BAROTROPIC_HEM,
+        vapor_head_hv: float = -10.0,
+        cav_wave_speed_ac: float = 5.0,
+    ) -> None:
+        rc = _lib().itm_solver_set_cavitation(
+            self._handle, int(model), float(vapor_head_hv), float(cav_wave_speed_ac)
+        )
+        if rc != 0:
+            raise RuntimeError(f"itm_solver_set_cavitation failed with code {rc}")
+
     def init_uniform(self, piezometric_depth: float, discharge: float) -> None:
         rc = _lib().itm_solver_init_uniform(self._handle, piezometric_depth, discharge)
         if rc != 0:
@@ -301,16 +332,23 @@ class PipeSolver:
             mass_balance_error_rel=raw.mass_balance_error_rel,
             wall_time_seconds=raw.wall_time_seconds,
             million_cell_updates_per_sec=raw.million_cell_updates_per_sec,
+            peak_head_ever=raw.peak_head_ever,
+            min_head_ever=raw.min_head_ever,
+            max_vapor_fraction_ever=raw.max_vapor_fraction_ever,
+            max_cavity_volume_ever=raw.max_cavity_volume_ever,
             used_gpu=bool(raw.used_gpu),
         )
 
     def get_state(self) -> dict[str, list[float]]:
         n = self.num_cells
         arr_t = ctypes.c_double * n
-        x, z, A, Q, y, hgl = arr_t(), arr_t(), arr_t(), arr_t(), arr_t(), arr_t()
+        x, z, A, Q, y, hgl, vf = arr_t(), arr_t(), arr_t(), arr_t(), arr_t(), arr_t(), arr_t()
         rc = _lib().itm_solver_get_state(self._handle, x, z, A, Q, y, hgl, n)
         if rc != 0:
             raise RuntimeError(f"itm_solver_get_state failed with code {rc}")
+        rc2 = _lib().itm_solver_get_vapor_fractions(self._handle, vf, n)
+        if rc2 != 0:
+            raise RuntimeError(f"itm_solver_get_vapor_fractions failed with code {rc2}")
         return {
             "x": list(x),
             "z_bed": list(z),
@@ -318,4 +356,5 @@ class PipeSolver:
             "Q": list(Q),
             "y": list(y),
             "hgl": list(hgl),
+            "vapor_fraction": list(vf),
         }

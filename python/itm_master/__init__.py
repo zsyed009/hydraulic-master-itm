@@ -2,6 +2,7 @@
 
 from .bindings import (
     BoundaryType,
+    CavitationModel,
     PipeSolver,
     ShapeType,
     SimResult,
@@ -11,6 +12,7 @@ from .bindings import (
 
 __all__ = [
     "BoundaryType",
+    "CavitationModel",
     "PipeSolver",
     "ShapeType",
     "SimResult",

@@ -130,6 +130,24 @@ int32_t itm_solver_set_pressurization_stencil(ItmSolverHandle* handle, int32_t n
     return 0;
 }
 
+int32_t itm_solver_set_cavitation(
+    ItmSolverHandle* handle,
+    int32_t cav_model,
+    double vapor_head_hv,
+    double cav_wave_speed_ac) {
+    if (!handle || !handle->solver) return -1;
+    try {
+        itm::CavitationConfig cav;
+        cav.model = static_cast<itm::CavitationModel>(cav_model);
+        cav.vapor_head_hv = vapor_head_hv;
+        cav.cav_wave_speed_ac = cav_wave_speed_ac;
+        handle->solver->set_cavitation(cav);
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
 int32_t itm_solver_init_uniform(ItmSolverHandle* handle, double piezometric_depth, double discharge) {
     if (!handle || !handle->solver) return -1;
     try {
@@ -190,6 +208,10 @@ int32_t itm_solver_run_until(
             out_result->mass_balance_error_rel = stats.mass_balance_error_rel;
             out_result->wall_time_seconds = stats.wall_time_seconds;
             out_result->million_cell_updates_per_sec = stats.million_cell_updates_per_sec;
+            out_result->peak_head_ever = stats.peak_head_ever;
+            out_result->min_head_ever = stats.min_head_ever;
+            out_result->max_vapor_fraction_ever = stats.max_vapor_fraction_ever;
+            out_result->max_cavity_volume_ever = stats.max_cavity_volume_ever;
             out_result->used_gpu = (stats.backend_name == "gpu_cuda") ? 1 : 0;
         }
         return 0;
@@ -220,6 +242,19 @@ int32_t itm_solver_get_state(
         if (Q_out) Q_out[i] = st.Q[i];
         if (y_out) y_out[i] = y[i];
         if (hgl_out) hgl_out[i] = hgl[i];
+    }
+    return 0;
+}
+
+int32_t itm_solver_get_vapor_fractions(
+    const ItmSolverHandle* handle,
+    double* vf_out,
+    int32_t n) {
+    if (!handle || !handle->solver || !vf_out) return -1;
+    const auto vf = handle->solver->vapor_fractions();
+    if (n != static_cast<int32_t>(vf.size())) return -2;
+    for (int32_t i = 0; i < n; ++i) {
+        vf_out[i] = vf[i];
     }
     return 0;
 }

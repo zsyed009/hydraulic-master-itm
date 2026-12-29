@@ -183,6 +183,59 @@ int main() {
     }
 
     test_joukowsky_water_hammer();
+
+    // Sealed sub-atmospheric siphon lake-at-rest (negative gauge pressure down to -5 m, no cavitation)
+    {
+        itm::PipeConfig cfg;
+        cfg.geometry = itm::ConduitGeometry::circular(1.0);
+        cfg.cavitation = {itm::CavitationModel::BarotropicHEM, -10.0, 5.0};
+        cfg.length = 100.0;
+        cfg.slope = -0.08;  // Upward slope: z rises from 0 m to +8 m
+        cfg.manning_n = 0.013;
+        cfg.wave_speed_a = 1000.0;
+        cfg.cfl = 0.8;
+        cfg.num_cells = 80;
+        cfg.left_bc = {itm::BoundaryType::ReflectiveWall, 0.0};
+        cfg.right_bc = {itm::BoundaryType::ReflectiveWall, 0.0};
+        itm::PipeSolver solver(cfg);
+        solver.initialize_lake_at_rest(3.0);  // Summit at z=8m has y = -5m (sub-atmospheric vacuum!)
+        const auto stats = solver.run_until(0.5);
+        const auto& st = solver.state();
+        const auto hgl = solver.hydraulic_grade_line();
+        double max_u = 0.0, max_hgl_err = 0.0;
+        for (int i = 0; i < cfg.num_cells; ++i) {
+            max_u = std::max(max_u, std::fabs(st.Q[i] / st.A[i]));
+            max_hgl_err = std::max(max_hgl_err, std::fabs(hgl[i] - 3.0));
+        }
+        expect_near(max_u, 0.0, 1e-12, "Sealed Sub-Atm Siphon Rest max |u|");
+        expect_near(max_hgl_err, 0.0, 1e-10, "Sealed Sub-Atm Siphon Rest max |HGL - 3.0|");
+        expect_near(stats.max_vapor_fraction_ever, 0.0, 0.0, "Sealed Sub-Atm Siphon no cavitation");
+        expect_near(stats.mass_balance_error_rel, 0.0, 1e-12, "Sealed Sub-Atm Siphon mass");
+    }
+
+    // Bergant-Simpson-scale column separation & cavity collapse smoke test
+    {
+        itm::PipeConfig cfg;
+        cfg.geometry = itm::ConduitGeometry::circular(0.0221);
+        cfg.cavitation = {itm::CavitationModel::BarotropicHEM, -10.0, 5.0};
+        cfg.length = 37.23;
+        cfg.slope = -0.0545;
+        cfg.manning_n = 0.0088;
+        cfg.wave_speed_a = 1319.0;
+        cfg.cfl = 0.9;
+        cfg.num_cells = 64;
+        cfg.pressurization_stencil = 0;
+        cfg.left_bc = {itm::BoundaryType::ConstantDepth, 22.0};
+        cfg.right_bc = {itm::BoundaryType::ReflectiveWall, 0.0};
+        itm::PipeSolver solver(cfg);
+        const double A0 = cfg.geometry.area_from_piezometric_depth_cav(22.0, cfg.wave_speed_a, cfg.cavitation);
+        solver.initialize_uniform(22.0, A0 * 0.30);
+        const auto stats = solver.run_until(0.30);
+        const bool formed_cavity = (stats.max_vapor_fraction_ever > 1e-4) && (stats.min_head_ever <= -9.5);
+        expect_near(formed_cavity ? 1.0 : 0.0, 1.0, 0.0, "Bergant-Simpson v0=0.30 column separation triggered");
+        expect_near(stats.mass_balance_error_rel, 0.0, 1e-12, "Bergant-Simpson v0=0.30 rel mass conservation");
+    }
+
     test_c_api_smoke();
 
     if (g_failures > 0) {

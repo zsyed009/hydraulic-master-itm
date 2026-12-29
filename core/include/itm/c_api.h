@@ -18,10 +18,13 @@ typedef struct ItmSimResult {
     double mass_balance_error_rel;
     double wall_time_seconds;
     double million_cell_updates_per_sec;
+    double peak_head_ever;
+    double min_head_ever;
+    double max_vapor_fraction_ever;
+    double max_cavity_volume_ever;
     int32_t used_gpu;
 } ItmSimResult;
 
-/* Shape types matching itm::ShapeType */
 enum {
     ITM_SHAPE_CIRCULAR = 0,
     ITM_SHAPE_RECTANGULAR = 1,
@@ -31,12 +34,16 @@ enum {
     ITM_SHAPE_TABULATED = 5
 };
 
-/* Boundary types matching itm::BoundaryType */
 enum {
     ITM_BC_TRANSMISSIVE = 0,
     ITM_BC_REFLECTIVE_WALL = 1,
     ITM_BC_CONSTANT_DEPTH = 2,
     ITM_BC_CONSTANT_DISCHARGE = 3
+};
+
+enum {
+    ITM_CAV_NONE_VENTILATED = 0,
+    ITM_CAV_BAROTROPIC_HEM = 1
 };
 
 int32_t itm_cuda_available(void);
@@ -77,6 +84,11 @@ int32_t itm_solver_set_bcs(
 
 int32_t itm_solver_set_spatial_order(ItmSolverHandle* handle, int32_t order);
 int32_t itm_solver_set_pressurization_stencil(ItmSolverHandle* handle, int32_t ns);
+int32_t itm_solver_set_cavitation(
+    ItmSolverHandle* handle,
+    int32_t cav_model,
+    double vapor_head_hv,
+    double cav_wave_speed_ac);
 
 int32_t itm_solver_init_uniform(ItmSolverHandle* handle, double piezometric_depth, double discharge);
 int32_t itm_solver_init_lake_at_rest(ItmSolverHandle* handle, double water_surface_elevation);
@@ -99,7 +111,11 @@ int32_t itm_solver_get_state(
     double* hgl_out,
     int32_t n);
 
-/* Direct geometry query utilities for Python/GIS/UI tools */
+int32_t itm_solver_get_vapor_fractions(
+    const ItmSolverHandle* handle,
+    double* vf_out,
+    int32_t n);
+
 int32_t itm_geometry_eval(
     int32_t shape_type,
     double p1,

@@ -28,3 +28,6 @@ jobs:
 
       - name: Run Tier-1 Python analytical & stress-test benchmark suite
         run: PYTHONPATH=python python3 benchmarks/tier1_analytical/run_tier1_suite.py
+
+      - name: Run Tier-2 Bergant-Simpson cavitation & column-separation suite
+        run: PYTHONPATH=python python3 benchmarks/tier2_cavitation/run_cavitation_suite.py

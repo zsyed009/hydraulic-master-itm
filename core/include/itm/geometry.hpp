@@ -19,13 +19,25 @@ inline constexpr double kGravity = 9.80665;
 inline constexpr double kPi = 3.14159265358979323846;
 inline constexpr int kMaxTabulatedStations = 64;
 
+enum class CavitationModel : int32_t {
+    NoneVentilated = 0,  // Open/ventilated TPA: A < Af reverts to free-surface open-channel flow
+    BarotropicHEM = 1    // Sealed conduit: sub-atmospheric liquid down to hv, then two-phase vapor cavity
+};
+
+struct CavitationConfig {
+    CavitationModel model = CavitationModel::NoneVentilated;
+    double vapor_head_hv = -10.0;      // Gauge vapor pressure head relative to crown (m), typically -10.0 m
+    double cav_wave_speed_ac = 5.0;    // Barotropic two-phase sonic speed in cavitating mixture (m/s)
+};
+
 struct CellPrimitives {
-    double u = 0.0;        // Velocity Q/A (m/s)
-    double y = 0.0;        // Piezometric depth h + hp (m)
-    double P = 0.0;        // Pressure force / rho = g*I1 + g*Af*hp (m^4/s^2)
-    double c = 0.0;        // Hyperbolic wave celerity (m/s)
-    double Rh = 0.0;       // Hydraulic radius (m)
-    bool pressurized = false;
+    double u = 0.0;             // Velocity Q/A (m/s)
+    double y = 0.0;             // Piezometric depth above invert h + hp (m; may be < 0 under vacuum)
+    double P = 0.0;             // Pressure force / rho (m^4/s^2; may be < 0 under vacuum)
+    double c = 0.0;             // Hyperbolic wave celerity (m/s)
+    double Rh = 0.0;            // Hydraulic radius (m)
+    double vapor_fraction = 0.0;// Local vapor void fraction alpha_v in [0, 1)
+    bool pressurized = false;   // True when single-phase full-bore liquid (A >= Af or A >= A_vap)
 };
 
 enum class ShapeType : int32_t {
@@ -587,6 +599,100 @@ struct ConduitGeometry {
         const double c_grav = std::sqrt(kGravity * A / std::max(T, T_min));
         p.c = (c_grav < wave_speed_a) ? c_grav : wave_speed_a;
         p.Rh = (Pw > 1e-14) ? (A / Pw) : 0.0;
+        p.vapor_fraction = 0.0;
+        p.pressurized = false;
+        return p;
+    }
+
+    // -------- Sealed Pipeline & Barotropic HEM Cavitation Extensions --------
+
+    ITM_HD double vapor_threshold_area(double wave_speed_a, const CavitationConfig& cav) const {
+        if (cav.model == CavitationModel::NoneVentilated) {
+            return full_area;
+        }
+        const double a2 = wave_speed_a * wave_speed_a;
+        const double frac = 1.0 + (kGravity * cav.vapor_head_hv) / a2;
+        return full_area * ((frac > 0.1) ? frac : 0.1);
+    }
+
+    ITM_HD double piezometric_depth_cav(
+        double A, double wave_speed_a, const CavitationConfig& cav) const {
+        if (cav.model == CavitationModel::NoneVentilated) {
+            return piezometric_depth(A, wave_speed_a);
+        }
+        if (A <= 0.0) return height + cav.vapor_head_hv;
+        const double A_vap = vapor_threshold_area(wave_speed_a, cav);
+        if (A >= A_vap) {
+            const double hp = (wave_speed_a * wave_speed_a / kGravity) * ((A - full_area) / full_area);
+            return height + hp;
+        }
+        const double ac2 = cav.cav_wave_speed_ac * cav.cav_wave_speed_ac;
+        const double hp = cav.vapor_head_hv + (ac2 / kGravity) * ((A - A_vap) / full_area);
+        return height + hp;
+    }
+
+    ITM_HD double area_from_piezometric_depth_cav(
+        double y, double wave_speed_a, const CavitationConfig& cav) const {
+        if (cav.model == CavitationModel::NoneVentilated) {
+            return area_from_piezometric_depth(y, wave_speed_a);
+        }
+        const double hp = y - height;
+        const double A_vap = vapor_threshold_area(wave_speed_a, cav);
+        if (hp >= cav.vapor_head_hv) {
+            return full_area * (1.0 + (kGravity * hp) / (wave_speed_a * wave_speed_a));
+        }
+        const double ac2 = cav.cav_wave_speed_ac * cav.cav_wave_speed_ac;
+        const double A = A_vap + full_area * (kGravity * (hp - cav.vapor_head_hv)) / ac2;
+        return (A > 1e-12 * full_area) ? A : (1e-12 * full_area);
+    }
+
+    ITM_HD double pressure_force_over_rho_cav(
+        double A, double wave_speed_a, const CavitationConfig& cav) const {
+        if (cav.model == CavitationModel::NoneVentilated) {
+            return pressure_force_over_rho(A, wave_speed_a);
+        }
+        const double A_vap = vapor_threshold_area(wave_speed_a, cav);
+        if (A >= A_vap) {
+            return kGravity * full_i1 + wave_speed_a * wave_speed_a * (A - full_area);
+        }
+        const double ac2 = cav.cav_wave_speed_ac * cav.cav_wave_speed_ac;
+        return kGravity * full_i1 + kGravity * full_area * cav.vapor_head_hv + ac2 * (A - A_vap);
+    }
+
+    ITM_HD CellPrimitives eval_primitives_cav(
+        double A, double Q, double wave_speed_a, double A_dry, const CavitationConfig& cav) const {
+        if (cav.model == CavitationModel::NoneVentilated) {
+            return eval_primitives(A, Q, wave_speed_a, A_dry);
+        }
+
+        CellPrimitives p{};
+        if (A <= A_dry) {
+            return p;
+        }
+        p.u = Q / A;
+        p.Rh = full_hydraulic_radius;
+
+        const double A_vap = vapor_threshold_area(wave_speed_a, cav);
+        if (A >= A_vap) {
+            const double dA = A - full_area;
+            const double a2 = wave_speed_a * wave_speed_a;
+            const double hp = (a2 / kGravity) * (dA / full_area);
+            p.y = height + hp;
+            p.P = kGravity * full_i1 + a2 * dA;
+            p.c = wave_speed_a;
+            p.vapor_fraction = 0.0;
+            p.pressurized = true;
+            return p;
+        }
+
+        // Two-phase barotropic vaporous cavitation / column separation regime (A < A_vap)
+        const double dA_cav = A - A_vap;  // negative
+        const double ac2 = cav.cav_wave_speed_ac * cav.cav_wave_speed_ac;
+        const double hp = cav.vapor_head_hv + (ac2 / kGravity) * (dA_cav / full_area);
+        p.y = height + hp;
+        p.P = kGravity * full_i1 + kGravity * full_area * cav.vapor_head_hv + ac2 * dA_cav;
+        p.c = cav.cav_wave_speed_ac;
+        p.vapor_fraction = (A_vap - A) / full_area;
         p.pressurized = false;
         return p;
     }

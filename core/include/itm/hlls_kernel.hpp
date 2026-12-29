@@ -121,7 +121,7 @@ ITM_HD inline InterfaceFlux hlls_interface_flux_prim(
         }
     } else {
         double c_stab_sq = (c_L > c_R) ? (c_L * c_L) : (c_R * c_R);
-        if (std::fabs(dA) > 1e-12) {
+        if (std::fabs(dA) > 1e-14 * full_area) {
             const double secant = (P_R - P_L) / dA;
             if (secant > c_stab_sq) {
                 c_stab_sq = secant;

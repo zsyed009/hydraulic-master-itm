@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #ifdef _OPENMP
@@ -28,9 +29,13 @@ PipeSolver::PipeSolver(const PipeConfig& config) : config_(config) {
     if (config_.spatial_order != 1 && config_.spatial_order != 2) {
         throw std::invalid_argument("spatial_order must be 1 or 2");
     }
+    if (config_.cavitation.cav_wave_speed_ac <= 0.0) {
+        throw std::invalid_argument("cav_wave_speed_ac must be positive");
+    }
 
     const int32_t N = config_.num_cells;
     dx_ = config_.length / static_cast<double>(N);
+    effective_dry_area_ = std::min(config_.dry_area_eps, 1e-8 * config_.geometry.full_area);
 
     state_.x.resize(N);
     state_.z_bed.resize(N);
@@ -61,8 +66,16 @@ void PipeSolver::set_spatial_order(int32_t order) {
     config_.spatial_order = order;
 }
 
+void PipeSolver::set_cavitation(const CavitationConfig& cav) {
+    if (cav.cav_wave_speed_ac <= 0.0) {
+        throw std::invalid_argument("cav_wave_speed_ac must be positive");
+    }
+    config_.cavitation = cav;
+}
+
 void PipeSolver::initialize_uniform(double piezometric_depth, double discharge) {
-    const double A0 = config_.geometry.area_from_piezometric_depth(piezometric_depth, config_.wave_speed_a);
+    const double A0 = config_.geometry.area_from_piezometric_depth_cav(
+        piezometric_depth, config_.wave_speed_a, config_.cavitation);
     std::fill(state_.A.begin(), state_.A.end(), A0);
     std::fill(state_.Q.begin(), state_.Q.end(), discharge);
     state_.time = 0.0;
@@ -73,9 +86,14 @@ void PipeSolver::initialize_uniform(double piezometric_depth, double discharge) 
 
 void PipeSolver::initialize_lake_at_rest(double water_surface_elevation) {
     const int32_t N = config_.num_cells;
+    const bool sealed = (config_.cavitation.model != CavitationModel::NoneVentilated);
     for (int32_t i = 0; i < N; ++i) {
-        const double y = std::max(0.0, water_surface_elevation - state_.z_bed[i]);
-        state_.A[i] = config_.geometry.area_from_piezometric_depth(y, config_.wave_speed_a);
+        double y = water_surface_elevation - state_.z_bed[i];
+        if (!sealed) {
+            y = std::max(0.0, y);
+        }
+        state_.A[i] = config_.geometry.area_from_piezometric_depth_cav(
+            y, config_.wave_speed_a, config_.cavitation);
         state_.Q[i] = 0.0;
     }
     state_.time = 0.0;
@@ -102,23 +120,31 @@ void PipeSolver::compute_ghost_state(
     double A_int, double Q_int, double z_int, double z_ghost,
     double& A_ghost, double& Q_ghost) const {
 
+    const bool sealed = (config_.cavitation.model != CavitationModel::NoneVentilated);
     switch (bc.type) {
         case BoundaryType::Transmissive:
             A_ghost = A_int;
             Q_ghost = Q_int;
             break;
         case BoundaryType::ReflectiveWall: {
-            const double y_int = config_.geometry.piezometric_depth(A_int, config_.wave_speed_a);
-            const double y_ghost = std::max(0.0, y_int + (z_int - z_ghost));
-            A_ghost = config_.geometry.area_from_piezometric_depth(y_ghost, config_.wave_speed_a);
+            const double y_int = config_.geometry.piezometric_depth_cav(
+                A_int, config_.wave_speed_a, config_.cavitation);
+            double y_ghost = y_int + (z_int - z_ghost);
+            if (!sealed) {
+                y_ghost = std::max(0.0, y_ghost);
+            }
+            A_ghost = config_.geometry.area_from_piezometric_depth_cav(
+                y_ghost, config_.wave_speed_a, config_.cavitation);
             Q_ghost = -Q_int;
             break;
         }
-        case BoundaryType::ConstantDepth:
-            A_ghost = config_.geometry.area_from_piezometric_depth(
-                std::max(0.0, bc.value), config_.wave_speed_a);
+        case BoundaryType::ConstantDepth: {
+            const double y_bc = sealed ? bc.value : std::max(0.0, bc.value);
+            A_ghost = config_.geometry.area_from_piezometric_depth_cav(
+                y_bc, config_.wave_speed_a, config_.cavitation);
             Q_ghost = Q_int;
             break;
+        }
         case BoundaryType::ConstantDischarge:
             A_ghost = A_int;
             Q_ghost = bc.value;
@@ -134,24 +160,24 @@ double PipeSolver::evaluate_primitives_and_max_speed(
 
     const int32_t N = config_.num_cells;
     const auto& geom = config_.geometry;
+    const auto& cav = config_.cavitation;
     const double a = config_.wave_speed_a;
-    const double A_dry = config_.dry_area_eps;
+    const double A_dry = effective_dry_area_;
 
-    // 1. Fused single-pass evaluation of cell primitives + global max wave speed
     double max_speed = 1e-6;
     int32_t any_press = 0;
-    int32_t any_free = 0;
+    int32_t any_non_press = 0;
 #ifdef _OPENMP
-#pragma omp parallel for reduction(max : max_speed) reduction(| : any_press, any_free) if (N >= 1024)
+#pragma omp parallel for reduction(max : max_speed) reduction(| : any_press, any_non_press) if (N >= 1024)
 #endif
     for (int32_t i = 0; i < N; ++i) {
-        const CellPrimitives p = geom.eval_primitives(A_in[i], Q_in[i], a, A_dry);
+        const CellPrimitives p = geom.eval_primitives_cav(A_in[i], Q_in[i], a, A_dry, cav);
         prim_[i] = p;
         omega_[i] = p.c;
         if (p.pressurized) {
             any_press = 1;
         } else if (A_in[i] > A_dry) {
-            any_free = 1;
+            any_non_press = 1;
         }
         const double sp = std::fabs(p.u) + p.c;
         if (sp > max_speed) {
@@ -159,24 +185,23 @@ double PipeSolver::evaluate_primitives_and_max_speed(
         }
     }
 
-    // 2. Boundary ghost states (MUST be included in CFL max_speed so pressurized BCs
-    //    cannot trigger CFL >> 1 over-pressurization spikes on step 1!)
     const double z_gL = state_.z_bed[0] + config_.slope * dx_;
     const double z_gR = state_.z_bed[N - 1] - config_.slope * dx_;
     compute_ghost_state(config_.left_bc, A_in[0], Q_in[0], state_.z_bed[0], z_gL, A_gL, Q_gL);
     compute_ghost_state(config_.right_bc, A_in[N - 1], Q_in[N - 1], state_.z_bed[N - 1], z_gR, A_gR, Q_gR);
-    p_gL = geom.eval_primitives(A_gL, Q_gL, a, A_dry);
-    p_gR = geom.eval_primitives(A_gR, Q_gR, a, A_dry);
+    p_gL = geom.eval_primitives_cav(A_gL, Q_gL, a, A_dry, cav);
+    p_gR = geom.eval_primitives_cav(A_gR, Q_gR, a, A_dry, cav);
 
     if (p_gL.pressurized || p_gR.pressurized) any_press = 1;
     max_speed = std::max(max_speed, std::fabs(p_gL.u) + p_gL.c);
     max_speed = std::max(max_speed, std::fabs(p_gR.u) + p_gR.c);
 
-    // 3. Malekpour & Karney (2016) / Khani et al. (2020) non-oscillatory HLL wave-speed stencil:
-    //    Active ONLY when both pressurized and free-surface regimes coexist in the pipe, and ONLY
-    //    for free-surface cells within NS cells of a pressurized cell (0% overhead on pure regimes).
+    // Malekpour & Karney (2016) / Khani et al. (2020) non-oscillatory HLL wave-speed stencil:
+    // Strictly restricted to ventilated open-sewer TPA (NoneVentilated). In sealed BarotropicHEM
+    // cavitation, Exp-003 ablation proved NS>0 artificially inflates small vapor cavities by ~70x.
     const int32_t ns = config_.pressurization_stencil;
-    if (ns > 0 && any_press && any_free) {
+    if (ns > 0 && cav.model == CavitationModel::NoneVentilated && any_press && any_non_press) {
+        const double y_thresh = geom.height;
 #ifdef _OPENMP
 #pragma omp parallel for reduction(max : max_speed) if (N >= 1024)
 #endif
@@ -201,12 +226,12 @@ double PipeSolver::evaluate_primitives_and_max_speed(
             }
 
             if (near_press) {
-                const double y_star = 1.001 * std::max(max_y, geom.height);
-                const double A_star = geom.area_from_piezometric_depth(y_star, a);
-                const double P_star = geom.pressure_force_over_rho(A_star, a);
+                const double y_star = std::max(max_y, y_thresh) + 0.001 * std::max(std::fabs(max_y), 1.0);
+                const double A_star = geom.area_from_piezometric_depth_cav(y_star, a, cav);
+                const double P_star = geom.pressure_force_over_rho_cav(A_star, a, cav);
                 const double dA_pos = A_star - A_in[i];
                 const double dP_pos = P_star - prim_[i].P;
-                if (dA_pos > 1e-12 && dP_pos > 0.0) {
+                if (dA_pos > 1e-14 * geom.full_area && dP_pos > 0.0) {
                     const double om = std::sqrt((dP_pos / dA_pos) * (A_star / A_in[i]));
                     const double om_clamped = std::clamp(om, prim_[i].c, a);
                     omega_[i] = om_clamped;
@@ -232,14 +257,15 @@ void PipeSolver::euler_stage(
 
     const int32_t N = config_.num_cells;
     const auto& geom = config_.geometry;
+    const auto& cav = config_.cavitation;
     const double a = config_.wave_speed_a;
-    const double A_dry = config_.dry_area_eps;
+    const double A_dry = effective_dry_area_;
     const double full_area = geom.full_area;
+    const bool sealed = (cav.model != CavitationModel::NoneVentilated);
 
     const double z_gL = state_.z_bed[0] + config_.slope * dx_;
     const double z_gR = state_.z_bed[N - 1] - config_.slope * dx_;
 
-    // Boundary faces
     {
         const InterfaceFlux fl = hlls_interface_flux_prim(
             full_area, A_gL, Q_gL, z_gL, p_gL, A_in[0], Q_in[0], state_.z_bed[0], prim_[0],
@@ -257,7 +283,6 @@ void PipeSolver::euler_stage(
         f2_plus_[N] = fr.f2_plus;
     }
 
-    // Interior faces
     if (config_.spatial_order == 1) {
 #ifdef _OPENMP
 #pragma omp parallel for if (N >= 1024)
@@ -273,9 +298,6 @@ void PipeSolver::euler_stage(
             f2_plus_[i] = fl.f2_plus;
         }
     } else {
-        // 2nd-order well-balanced MUSCL reconstruction on (HGL = z + y, Q) with minmod limiter.
-        // Automatically drops to 1st-order across wet-dry fronts and mixed-flow regime interfaces
-        // to preserve exact positivity and suppress pressurization-bore oscillations.
 #ifdef _OPENMP
 #pragma omp parallel for if (N >= 1024)
 #endif
@@ -313,11 +335,10 @@ void PipeSolver::euler_stage(
             const double dQ_L = minmod(Q_in[iL] - Q_in[iL - 1], Q_in[iR] - Q_in[iL]);
             const double dQ_R = minmod(Q_in[iR] - Q_in[iL],     Q_in[iR + 1] - Q_in[iR]);
 
-            // Evaluate reconstructed HGL at cell-center bed elevations (well-balanced on sloped bed!)
             const double yL_rec = (H_L + 0.5 * dH_L) - state_.z_bed[iL];
             const double yR_rec = (H_R - 0.5 * dH_R) - state_.z_bed[iR];
 
-            if (yL_rec <= 0.0 || yR_rec <= 0.0) {
+            if (!sealed && (yL_rec <= 0.0 || yR_rec <= 0.0)) {
                 const InterfaceFlux fl = hlls_interface_flux_prim(
                     full_area,
                     A_in[iL], Q_in[iL], state_.z_bed[iL], prim_[iL],
@@ -329,13 +350,13 @@ void PipeSolver::euler_stage(
                 continue;
             }
 
-            const double AL_rec = geom.area_from_piezometric_depth(yL_rec, a);
-            const double AR_rec = geom.area_from_piezometric_depth(yR_rec, a);
+            const double AL_rec = geom.area_from_piezometric_depth_cav(yL_rec, a, cav);
+            const double AR_rec = geom.area_from_piezometric_depth_cav(yR_rec, a, cav);
             const double QL_rec = Q_in[iL] + 0.5 * dQ_L;
             const double QR_rec = Q_in[iR] - 0.5 * dQ_R;
 
-            const CellPrimitives pL_rec = geom.eval_primitives(AL_rec, QL_rec, a, A_dry);
-            const CellPrimitives pR_rec = geom.eval_primitives(AR_rec, QR_rec, a, A_dry);
+            const CellPrimitives pL_rec = geom.eval_primitives_cav(AL_rec, QL_rec, a, A_dry, cav);
+            const CellPrimitives pR_rec = geom.eval_primitives_cav(AR_rec, QR_rec, a, A_dry, cav);
 
             const InterfaceFlux fl = hlls_interface_flux_prim(
                 full_area,
@@ -348,7 +369,6 @@ void PipeSolver::euler_stage(
         }
     }
 
-    // Conservative update + semi-implicit Manning friction (reuses cached Rh when nearly unchanged)
     const double dt_over_dx = dt / dx_;
     const double manning_n2 = config_.manning_n * config_.manning_n;
 
@@ -363,7 +383,6 @@ void PipeSolver::euler_stage(
             A_new = 0.0;
             Q_new = 0.0;
         } else if (manning_n2 > 0.0) {
-            // Use precomputed Rh from current state (1st-order consistent in dt, avoids extra geometry inversion!)
             const double Rh = (prim_[i].Rh > 1e-10) ? prim_[i].Rh : geom.hydraulic_radius(A_new);
             if (Rh > 1e-10) {
                 const double u_star = Q_new / A_new;
@@ -402,7 +421,6 @@ double PipeSolver::step(double dt_max) {
         state_.Q.swap(Q_next_);
         cumulative_net_inflow_ += net_inflow;
     } else {
-        // 2nd-order SSP-RK2 (Heun's method): TVD, positivity-preserving, exact mass conservation
         double inflow_1 = 0.0;
         euler_stage(state_.A, state_.Q, A_gL, Q_gL, p_gL, A_gR, Q_gR, p_gR,
                     dt, A_stage1_, Q_stage1_, inflow_1);
@@ -432,10 +450,41 @@ double PipeSolver::step(double dt_max) {
 SimulationStats PipeSolver::run_until(double target_time, int64_t max_steps) {
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t start_steps = state_.step_count;
+    const int32_t N = config_.num_cells;
+    const auto& geom = config_.geometry;
+    const auto& cav = config_.cavitation;
+    const double a = config_.wave_speed_a;
+    const double A_vap = geom.vapor_threshold_area(a, cav);
+    const bool track_cav = (cav.model != CavitationModel::NoneVentilated);
+
+    double peak_head = -std::numeric_limits<double>::infinity();
+    double min_head = std::numeric_limits<double>::infinity();
+    double max_vf = 0.0;
+    double max_cav_vol = 0.0;
+
+    auto update_telemetry = [&]() {
+        double cav_vol = 0.0;
+        for (int32_t i = 0; i < N; ++i) {
+            const double Ai = state_.A[i];
+            const double yi = geom.piezometric_depth_cav(Ai, a, cav);
+            if (yi > peak_head) peak_head = yi;
+            if (yi < min_head) min_head = yi;
+            if (track_cav && Ai < A_vap) {
+                const double dA = A_vap - Ai;
+                const double vf = dA / geom.full_area;
+                if (vf > max_vf) max_vf = vf;
+                cav_vol += dA * dx_;
+            }
+        }
+        if (cav_vol > max_cav_vol) max_cav_vol = cav_vol;
+    };
+
+    update_telemetry();
 
     while (state_.time < target_time - 1e-12 && (state_.step_count - start_steps) < max_steps) {
         const double remaining = target_time - state_.time;
         step(remaining);
+        update_telemetry();
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -453,7 +502,11 @@ SimulationStats PipeSolver::run_until(double target_time, int64_t max_steps) {
     stats.mass_balance_error_rel = std::fabs(stats.mass_balance_error_abs) / denom;
     stats.wall_time_seconds = wall_sec;
     stats.million_cell_updates_per_sec =
-        (wall_sec > 0.0) ? (static_cast<double>(executed) * static_cast<double>(config_.num_cells) / (wall_sec * 1e6)) : 0.0;
+        (wall_sec > 0.0) ? (static_cast<double>(executed) * static_cast<double>(N) / (wall_sec * 1e6)) : 0.0;
+    stats.peak_head_ever = peak_head;
+    stats.min_head_ever = min_head;
+    stats.max_vapor_fraction_ever = max_vf;
+    stats.max_cavity_volume_ever = max_cav_vol;
 #ifdef _OPENMP
     stats.backend_name = "cpu_openmp";
 #else
@@ -466,7 +519,7 @@ std::vector<double> PipeSolver::piezometric_depths() const {
     const int32_t N = config_.num_cells;
     std::vector<double> y(N);
     for (int32_t i = 0; i < N; ++i) {
-        y[i] = config_.geometry.piezometric_depth(state_.A[i], config_.wave_speed_a);
+        y[i] = config_.geometry.piezometric_depth_cav(state_.A[i], config_.wave_speed_a, config_.cavitation);
     }
     return y;
 }
@@ -475,7 +528,8 @@ std::vector<double> PipeSolver::hydraulic_grade_line() const {
     const int32_t N = config_.num_cells;
     std::vector<double> hgl(N);
     for (int32_t i = 0; i < N; ++i) {
-        hgl[i] = state_.z_bed[i] + config_.geometry.piezometric_depth(state_.A[i], config_.wave_speed_a);
+        hgl[i] = state_.z_bed[i]
+               + config_.geometry.piezometric_depth_cav(state_.A[i], config_.wave_speed_a, config_.cavitation);
     }
     return hgl;
 }
@@ -484,17 +538,46 @@ std::vector<double> PipeSolver::velocities() const {
     const int32_t N = config_.num_cells;
     std::vector<double> u(N, 0.0);
     for (int32_t i = 0; i < N; ++i) {
-        if (state_.A[i] > config_.dry_area_eps) {
+        if (state_.A[i] > effective_dry_area_) {
             u[i] = state_.Q[i] / state_.A[i];
         }
     }
     return u;
 }
 
+std::vector<double> PipeSolver::vapor_fractions() const {
+    const int32_t N = config_.num_cells;
+    std::vector<double> vf(N, 0.0);
+    if (config_.cavitation.model == CavitationModel::NoneVentilated) {
+        return vf;
+    }
+    const double A_vap = config_.geometry.vapor_threshold_area(config_.wave_speed_a, config_.cavitation);
+    for (int32_t i = 0; i < N; ++i) {
+        if (state_.A[i] < A_vap) {
+            vf[i] = (A_vap - state_.A[i]) / config_.geometry.full_area;
+        }
+    }
+    return vf;
+}
+
 double PipeSolver::total_water_volume() const {
     double vol = 0.0;
     for (double Ai : state_.A) {
         vol += Ai * dx_;
+    }
+    return vol;
+}
+
+double PipeSolver::total_cavity_volume() const {
+    if (config_.cavitation.model == CavitationModel::NoneVentilated) {
+        return 0.0;
+    }
+    const double A_vap = config_.geometry.vapor_threshold_area(config_.wave_speed_a, config_.cavitation);
+    double vol = 0.0;
+    for (double Ai : state_.A) {
+        if (Ai < A_vap) {
+            vol += (A_vap - Ai) * dx_;
+        }
     }
     return vol;
 }
