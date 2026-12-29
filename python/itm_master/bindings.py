@@ -75,9 +75,12 @@ def _load_library() -> ctypes.CDLL:
         candidates.append(Path(env_path))
 
     repo_root = Path(__file__).resolve().parents[2]
-    for libname in ("libitm_core.so", "libitm_core.dylib", "itm_core.dll"):
-        candidates.append(repo_root / "build" / libname)
-        candidates.append(repo_root / "build-cuda" / libname)
+    libnames = ("libitm_core.so", "libitm_core.dylib", "itm_core.dll", "libitm_core.dll")
+    for build_dir in ("build-cuda", "build"):
+        for subdir in ("", "Release", "RelWithDebInfo", "Debug"):
+            base = repo_root / build_dir / subdir if subdir else repo_root / build_dir
+            for libname in libnames:
+                candidates.append(base / libname)
 
     for path in candidates:
         if path.exists():

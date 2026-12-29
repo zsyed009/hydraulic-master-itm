@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Hydraulic Master Studio — Zero-Dependency Local GUI Server.
+Hydraulic Master Studio Pro — Commercial-Style Engineering Workbench Server
+with Built-in Interactive Python Kernel & C++20/CUDA Engine Bridge.
 
-Bridges the browser-based engineering UI (ui/index.html) directly to the compiled
-C++20/CUDA engine (libitm_core) using only the Python standard library.
+Binds to 127.0.0.1 (local workstation only) and exposes:
+  - Commercial CAD/Hydraulic Workbench UI (ui/index.html)
+  - Real-time C++20/CUDA FVM simulation API (/api/simulate)
+  - Geometry curve analyzer for all conduit shapes (/api/geometry_curves)
+  - Embedded persistent Python IDE & REPL console (/api/python/exec, /api/python/reset)
+  - QGIS-ready WGS84 GeoJSON export (/api/export_geojson)
 
 Usage:
     python3 ui/studio_server.py --port 8080
@@ -12,10 +17,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
+import io
 import json
 import math
-import os
 import sys
+import threading
+import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +33,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
+import itm_master  # noqa: E402
 from itm_master import (  # noqa: E402
     BoundaryType,
     CavitationModel,
@@ -70,7 +80,7 @@ PRESETS = {
     "bergant_simpson_high": {
         "name": "Severe Column Separation (v0 = 1.40 m/s)",
         "badge": "High-Intensity Cavitation",
-        "description": "Severe vaporous column separation in the Bergant-Simpson rig: cavity lasts ~309 ms and reaches 7.6% void fraction (36.9 mL).",
+        "description": "Severe vaporous column separation in the Bergant-Simpson rig: cavity lasts ~309 ms and reaches ~8.6% void fraction.",
         "shape": "CIRCULAR",
         "p1": 0.0221,
         "p2": 0.0,
@@ -100,7 +110,7 @@ PRESETS = {
     "rapid_filling_bore_circular": {
         "name": "Rapid Filling Pressurization Bore (Circular, a = 1000 m/s)",
         "badge": "Mixed Flow + NS=4 Stabilizer",
-        "description": "Sudden 4.0 m reservoir head rushes into a half-full 1.0 m circular sewer. Toggle NS=0 vs NS=4 to see the 30x spike suppression live!",
+        "description": "Sudden 4.0 m reservoir head rushes into a half-full 1.0 m circular sewer. Compare NS=0 vs NS=4 directly in the viewport!",
         "shape": "CIRCULAR",
         "p1": 1.0,
         "p2": 0.0,
@@ -219,33 +229,158 @@ PRESETS = {
     },
 }
 
+PYTHON_TEMPLATES = {
+    "inspect_and_run": {
+        "label": "1. Run & Inspect Active GUI Model",
+        "code": """# Built-in Hydraulic Master Python Script
+# Variables already available: itm, model, PRESETS, last_result, run_model(), compare_scenario()
 
-def _sample_cross_section(shape: ShapeType, p1: float, p2: float, p3: float, closed_top: bool,
-                          custom_eta: list[float] | None = None,
-                          custom_width: list[float] | None = None) -> dict:
+print("Active shape:", model["shape"], "| Wave speed a =", model["wave_speed_a"], "m/s")
+res = run_model(model)  # Executes compiled C++20 engine & updates GUI viewport!
+st = res["stats"]
+print(f"Solved {st['total_steps']:,} steps in {st['wall_time_ms']:.2f} ms ({st['mcups']:.1f} MCUPS)")
+print(f"Peak gauge head = {st['peak_gauge_hp']:.2f} m | Min = {st['min_gauge_hp']:.2f} m")
+print(f"Max vapor void  = {st['max_vapor_fraction_ever']*100:.2f}% | Rel mass err = {st['rel_mass_err']:.2e}")
+""",
+    },
+    "wave_speed_sweep": {
+        "label": "2. Wave-Speed & Cavitation Sensitivity Sweep",
+        "code": """# Parametric wave-speed sweep on the Bergant & Simpson (1999) cavitation rig
+base = dict(PRESETS["bergant_simpson_low"])
+
+print(f"{'a (m/s)':>8s} | {'Peak Head (m)':>13s} | {'Min Head (m)':>12s} | {'Max Void %':>10s} | {'Mass Err':>10s}")
+print("-" * 66)
+for a_val in (600.0, 900.0, 1100.0, 1319.0):
+    cfg = dict(base, wave_speed_a=a_val)
+    res = run_model(cfg, update_gui=(a_val == 1319.0))
+    s = res["stats"]
+    print(f"{a_val:8.0f} | {s['peak_gauge_hp']:13.2f} | {s['min_gauge_hp']:12.2f} | {s['max_vapor_fraction_ever']*100:9.2f}% | {s['rel_mass_err']:10.2e}")
+""",
+    },
+    "compare_ns_ablation": {
+        "label": "3. Live Overlay: Bore Stabilizer NS=0 vs NS=4",
+        "code": """# Compare standard TPA (NS=0) vs Malekpour-Karney stabilizer (NS=4) directly on GUI charts!
+cfg_ns0 = dict(PRESETS["rapid_filling_bore_circular"], pressurization_stencil=0)
+cfg_ns4 = dict(PRESETS["rapid_filling_bore_circular"], pressurization_stencil=4)
+
+res_ns0 = compare_scenario("Baseline NS=0 (Unstabilized)", cfg_ns0)
+res_ns4 = run_model(cfg_ns4)
+
+print(f"NS=0 Peak Head: {res_ns0['stats']['peak_head_ever']:.2f} m  (mass err {res_ns0['stats']['rel_mass_err']:.2e})")
+print(f"NS=4 Peak Head: {res_ns4['stats']['peak_head_ever']:.2f} m  (mass err {res_ns4['stats']['rel_mass_err']:.2e})")
+print("-> Check Tab 3 (Time-History & Comparison) to see both curves overlaid!")
+""",
+    },
+    "multi_shape_bench": {
+        "label": "4. Multi-Shape Conduit Benchmark (5 Shapes)",
+        "code": """# Benchmark Circular, Box, Trapezoidal, Egg, and Horseshoe conduits via C++20 libitm_core
+shapes = [
+    ("Circular D=1.2m",      itm.ShapeType.CIRCULAR,    1.2, 0.0, 0.0),
+    ("Box 1.2x1.2m",         itm.ShapeType.RECTANGULAR, 1.2, 1.2, 0.0),
+    ("Trapezoid 0.8,1.2,m=.3", itm.ShapeType.TRAPEZOIDAL, 0.8, 1.2, 0.3),
+    ("Egg Sewer H=1.5m",     itm.ShapeType.EGG,         1.5, 0.0, 0.0),
+    ("Horseshoe D=1.4m",     itm.ShapeType.HORSESHOE,   1.4, 0.0, 0.0),
+]
+
+print(f"{'Conduit':24s} | {'Half-Depth Area':>15s} | {'Top Width':>9s} | {'Celerity c':>10s} | {'Roundtrip Err':>13s}")
+print("-" * 82)
+for label, stype, p1, p2, p3 in shapes:
+    H = p2 if p2 > 0 else p1
+    ev = itm.eval_geometry(stype, p1, p2, p3, True, 0.5 * H, 1000.0)
+    err = abs(ev["roundtrip_depth"] - 0.5 * H)
+    print(f"{label:24s} | {ev['area']:13.4f} m2 | {ev['top_width']:7.3f} m | {ev['celerity']:7.3f} m/s | {err:13.2e}")
+""",
+    },
+    "custom_polygon_gis": {
+        "label": "5. Custom Arch Culvert + Push to GUI & Export GeoJSON",
+        "code": """# Define an arbitrary user polygon cross-section, simulate cavitation, and push to GUI!
+cfg = {
+    "shape": "TABULATED",
+    "custom_eta":   [0.0, 0.25, 0.70, 1.05, 1.30, 1.45, 1.50],
+    "custom_width": [1.4, 1.80, 1.80, 1.50, 1.00, 0.45, 0.00],
+    "length": 200.0,
+    "slope": -0.02,
+    "manning_n": 0.013,
+    "wave_speed_a": 1000.0,
+    "num_cells": 100,
+    "cfl": 0.85,
+    "cavitation_model": "BAROTROPIC_HEM",
+    "vapor_head_hv": -10.0,
+    "cav_wave_speed_ac": 5.0,
+    "init_mode": "steady_pressurized",
+    "init_head": 22.0,
+    "init_velocity": 1.0,
+    "left_bc_type": "CONSTANT_DEPTH",
+    "left_bc_val": 22.0,
+    "right_bc_type": "REFLECTIVE_WALL",
+    "right_bc_val": 0.0,
+    "t_end": 1.8,
+    "n_frames": 90,
+}
+res = run_model(cfg)
+out_file = export_geojson("custom_arch_from_python.geojson")
+print(f"Custom Arch Peak = {res['stats']['peak_gauge_hp']:.2f} m | Max Vapor = {res['stats']['max_vapor_fraction_ever']*100:.2f}%")
+print(f"Exported QGIS-ready GeoJSON to: {out_file}")
+""",
+    },
+}
+
+
+def _sample_cross_section(
+    shape: ShapeType,
+    p1: float,
+    p2: float,
+    p3: float,
+    closed_top: bool,
+    custom_eta: list[float] | None = None,
+    custom_width: list[float] | None = None,
+) -> dict:
     if shape == ShapeType.TABULATED and custom_eta and custom_width:
         H = max(custom_eta) - min(custom_eta)
+        eta0 = custom_eta[0]
+        eta = [e - eta0 for e in custom_eta]
+        widths = list(custom_width)
+        # Compute exact area/perim curves for tabulated profile
+        areas, perims, cels = [0.0], [widths[0]], [0.0]
+        cum_a = 0.0
+        cum_p = widths[0]
+        for k in range(len(eta) - 1):
+            d = eta[k + 1] - eta[k]
+            b0, b1 = widths[k], widths[k + 1]
+            cum_a += 0.5 * (b0 + b1) * d
+            cum_p += 2.0 * math.hypot(d, 0.5 * (b1 - b0))
+            areas.append(cum_a)
+            perims.append(cum_p)
+            cels.append(math.sqrt(G * cum_a / max(b1, 1e-4)) if b1 > 1e-4 else 100.0)
         return {
             "height": H,
-            "max_width": max(custom_width) if custom_width else 1.0,
-            "eta": [e - custom_eta[0] for e in custom_eta],
-            "width": list(custom_width),
+            "max_width": max(widths) if widths else 1.0,
+            "eta": eta,
+            "width": widths,
+            "area": areas,
+            "perimeter": perims,
+            "celerity": cels,
         }
 
     H = p2 if shape in (ShapeType.RECTANGULAR, ShapeType.TRAPEZOIDAL) else p1
     n_pts = 41
-    eta = []
-    widths = []
+    eta, widths, areas, perims, cels = [], [], [], [], []
     for k in range(n_pts):
         h = (k / (n_pts - 1)) * H
         ev = eval_geometry(shape, p1, p2, p3, closed_top, h, 1000.0)
-        eta.append(h)
-        widths.append(ev["top_width"])
+        eta.append(round(h, 6))
+        widths.append(round(ev["top_width"], 6))
+        areas.append(round(ev["area"], 6))
+        perims.append(round(ev["perimeter"], 6))
+        cels.append(round(min(ev["celerity"], 50.0), 4))
     return {
         "height": H,
         "max_width": max(widths) if widths else p1,
         "eta": eta,
         "width": widths,
+        "area": areas,
+        "perimeter": perims,
+        "celerity": cels,
     }
 
 
@@ -276,7 +411,6 @@ def run_simulation_request(payload: dict) -> dict:
 
     if shape == ShapeType.TABULATED:
         if not custom_eta or not custom_width:
-            # Default modified arch-box polygon
             custom_eta = [0.0, 0.2, 0.6, 0.9, 1.0]
             custom_width = [0.8, 1.2, 1.2, 0.7, 0.0]
         solver = PipeSolver.from_tabulated(
@@ -308,7 +442,6 @@ def run_simulation_request(payload: dict) -> dict:
     init_vel = float(payload.get("init_velocity", 0.0))
 
     if shape == ShapeType.TABULATED:
-        # Compute full area via trapezoidal sum
         A_full = sum(
             0.5 * (custom_width[k] + custom_width[k + 1]) * (custom_eta[k + 1] - custom_eta[k])
             for k in range(len(custom_eta) - 1)
@@ -333,8 +466,7 @@ def run_simulation_request(payload: dict) -> dict:
         Sf = (manning_n ** 2) * (init_vel ** 2) / (Rh_full ** (4.0 / 3.0)) if Rh_full > 1e-9 else 0.0
         dx = length / num_cells
         z_start = slope * length if slope >= 0.0 else 0.0
-        A_init = []
-        Q_init = []
+        A_init, Q_init = [], []
         for i in range(num_cells):
             xi = (i + 0.5) * dx
             zi = z_start - slope * xi
@@ -360,12 +492,7 @@ def run_simulation_request(payload: dict) -> dict:
     crown = [zb + crown_h for zb in z_bed]
 
     frames = []
-    probe_t = []
-    probe_up = []
-    probe_mid = []
-    probe_down = []
-    probe_vf_down = []
-
+    probe_t, probe_up, probe_mid, probe_down, probe_vf_down = [], [], [], [], []
     max_hgl = list(st0["hgl"])
     min_hgl = list(st0["hgl"])
     max_vf = list(st0["vapor_fraction"])
@@ -429,6 +556,7 @@ def run_simulation_request(payload: dict) -> dict:
             "spatial_order": spatial_order,
             "pressurization_stencil": ns,
         },
+        "config": copy.deepcopy(payload),
         "x": [round(v, 4) for v in x],
         "z_bed": [round(v, 4) for v in z_bed],
         "crown": [round(v, 4) for v in crown],
@@ -472,13 +600,11 @@ def build_geojson(sim_data: dict, origin_lon: float = -87.6298, origin_lat: floa
     max_vf = sim_data["envelopes"]["max_vf"]
     length = sim_data["meta"]["length"]
 
-    # Map x along an urban east-northeast corridor (~111,320 m per deg lat)
     deg_per_m_lat = 1.0 / 111320.0
     deg_per_m_lon = 1.0 / (111320.0 * math.cos(math.radians(origin_lat)))
     bearing_rad = math.radians(28.0)
 
     def to_lonlat(dist_m: float) -> list[float]:
-        # Gentle engineering curve for realistic GIS visualization
         bend = 0.06 * length * math.sin(math.pi * dist_m / max(length, 1.0))
         dx_e = dist_m * math.cos(bearing_rad) - bend * math.sin(bearing_rad)
         dy_n = dist_m * math.sin(bearing_rad) + bend * math.cos(bearing_rad)
@@ -519,6 +645,116 @@ def build_geojson(sim_data: dict, origin_lon: float = -87.6298, origin_lat: floa
     }
 
 
+class EmbeddedPythonKernel:
+    """
+    Persistent in-app Python scripting kernel (similar to QGIS / InfoWorks ICM / ParaView).
+    Allows engineers to write & execute Python scripts that interact live with the GUI
+    viewport, scenario overlay, C++20 libitm_core solver, and GIS exporter.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.last_result: dict | None = None
+        self.pending_gui_result: dict | None = None
+        self.pending_compare: dict | None = None
+        self.ns: dict = {}
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.ns = {
+                "__name__": "__hydraulic_master_console__",
+                "math": math,
+                "json": json,
+                "itm": itm_master,
+                "PipeSolver": PipeSolver,
+                "ShapeType": ShapeType,
+                "BoundaryType": BoundaryType,
+                "CavitationModel": CavitationModel,
+                "eval_geometry": eval_geometry,
+                "PRESETS": copy.deepcopy(PRESETS),
+                "model": copy.deepcopy(PRESETS["bergant_simpson_low"]),
+                "last_result": self.last_result,
+                "run_model": self._api_run_model,
+                "compare_scenario": self._api_compare_scenario,
+                "export_geojson": self._api_export_geojson,
+            }
+
+    def _api_run_model(self, cfg: dict | None = None, update_gui: bool = True) -> dict:
+        target = cfg if cfg is not None else self.ns.get("model", PRESETS["bergant_simpson_low"])
+        res = run_simulation_request(target)
+        self.last_result = res
+        self.ns["last_result"] = res
+        self.ns["model"] = copy.deepcopy(target)
+        if update_gui:
+            self.pending_gui_result = res
+        return res
+
+    def _api_compare_scenario(self, label: str, cfg: dict) -> dict:
+        res = run_simulation_request(cfg)
+        self.pending_compare = {"label": str(label), "data": res}
+        return res
+
+    def _api_export_geojson(self, filename: str = "hydraulic_master_export.geojson") -> str:
+        if not self.last_result:
+            raise RuntimeError("No simulation result yet. Call run_model() first.")
+        gj = build_geojson(self.last_result)
+        out_dir = REPO_ROOT / "gis" / "exports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(filename).name
+        out_path = out_dir / safe_name
+        out_path.write_text(json.dumps(gj, indent=2) + "\n")
+        return str(out_path)
+
+    def execute(self, code: str, active_model: dict | None = None) -> dict:
+        with self._lock:
+            if active_model is not None:
+                self.ns["model"] = copy.deepcopy(active_model)
+            self.pending_gui_result = None
+            self.pending_compare = None
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            t0 = time.perf_counter()
+            ok = True
+            expr_repr = None
+
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                try:
+                    # Try evaluating single expression for interactive REPL feel
+                    stripped = code.strip()
+                    if stripped and "\n" not in stripped:
+                        try:
+                            val = eval(compile(stripped, "<studio_console>", "eval"), self.ns)
+                            if val is not None:
+                                expr_repr = repr(val)
+                        except SyntaxError:
+                            exec(compile(code, "<studio_console>", "exec"), self.ns)
+                    else:
+                        exec(compile(code, "<studio_console>", "exec"), self.ns)
+                except Exception:
+                    ok = False
+                    traceback.print_exc(file=stderr_buf)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            out_text = stdout_buf.getvalue()
+            if expr_repr is not None:
+                out_text = (out_text + expr_repr + "\n") if out_text else (expr_repr + "\n")
+
+            return {
+                "ok": ok,
+                "stdout": out_text,
+                "stderr": stderr_buf.getvalue(),
+                "elapsed_ms": elapsed_ms,
+                "updated_sim": self.pending_gui_result,
+                "compare_scenario": self.pending_compare,
+                "updated_model": self.ns.get("model") if self.pending_gui_result else None,
+            }
+
+
+KERNEL = EmbeddedPythonKernel()
+
+
 class StudioHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         sys.stderr.write(f"[Studio] {self.address_string()} - {format % args}\n")
@@ -550,12 +786,28 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/favicon.ico":
+            svg = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+                b'<rect width="32" height="32" rx="6" fill="#0284c7"/>'
+                b'<text x="16" y="22" font-size="14" font-family="sans-serif" font-weight="bold" '
+                b'fill="#ffffff" text-anchor="middle">HM</text></svg>'
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(svg)))
+            self.end_headers()
+            self.wfile.write(svg)
+            return
+
         if self.path == "/api/info":
             self._send_json({
-                "engine": "Hydraulic Master ITM v0.3.0 (C++20 / CUDA SoA)",
+                "engine": "Hydraulic Master ITM v0.4.0 (C++20 / CUDA SoA)",
+                "python_version": sys.version.split()[0],
                 "cuda_available": cuda_available(),
                 "shapes": [s.name for s in ShapeType],
                 "presets": PRESETS,
+                "python_templates": PYTHON_TEMPLATES,
             })
             return
 
@@ -569,6 +821,9 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             if self.path == "/api/simulate":
                 result = run_simulation_request(payload)
+                KERNEL.last_result = result
+                KERNEL.ns["last_result"] = result
+                KERNEL.ns["model"] = copy.deepcopy(payload)
                 self._send_json(result)
                 return
 
@@ -578,6 +833,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json(geojson)
                 return
 
+            if self.path == "/api/python/exec":
+                code = str(payload.get("code", ""))
+                active_model = payload.get("model")
+                res = KERNEL.execute(code, active_model=active_model)
+                self._send_json(res)
+                return
+
+            if self.path == "/api/python/reset":
+                KERNEL.reset()
+                self._send_json({"ok": True, "message": "Python kernel namespace reset."})
+                return
+
             self.send_error(404, "Unknown API endpoint")
         except Exception as exc:
             traceback.print_exc()
@@ -585,18 +852,19 @@ class StudioHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Hydraulic Master Studio GUI Server")
+    parser = argparse.ArgumentParser(description="Hydraulic Master Studio Pro GUI Server")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     args = parser.parse_args()
 
     server = ThreadingHTTPServer((args.host, args.port), StudioHandler)
-    print(f"Hydraulic Master Studio running at http://{args.host}:{args.port}")
+    print(f"Hydraulic Master Studio Pro running at http://{args.host}:{args.port}")
+    print(f"Embedded Python {sys.version.split()[0]} Kernel: ACTIVE (local workstation only)")
     print(f"CUDA GPU available: {cuda_available()} | Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down Hydraulic Master Studio.")
+        print("\nShutting down Hydraulic Master Studio Pro.")
         server.server_close()
 
 

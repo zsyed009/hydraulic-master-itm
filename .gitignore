@@ -40,6 +40,7 @@ ui/src-tauri/target/
 *.vtk
 *.vtu
 experiments/**/outputs/
+gis/exports/*.geojson
 
 # IDE / OS
 .vscode/

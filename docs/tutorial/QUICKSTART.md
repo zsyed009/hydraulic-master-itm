@@ -13,53 +13,68 @@
 
 ---
 
-## 2. Clone & Build in 30 Seconds
+## 2. One-Command Launch (Auto-Builds & Opens Studio Pro)
 
-### Linux / macOS
+The fastest way to get started on **Windows, macOS, or Linux**:
+
 ```bash
 git clone https://github.com/zsyed009/hydraulic-master-itm.git
 cd hydraulic-master-itm
 
+# Auto-builds the C++20 engine if missing, starts Studio Pro, and opens your browser:
+python3 launch_studio.py
+```
+
+*(On Windows PowerShell, use `python launch_studio.py`. To build with NVIDIA CUDA GPU support, add `--rebuild --cuda`.)*
+
+### Manual CMake Build & Unit Tests (Optional)
+```bash
+# Linux / macOS
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-```
 
-### Windows (PowerShell with Visual Studio / CMake)
-```powershell
-git clone https://github.com/zsyed009/hydraulic-master-itm.git
-cd hydraulic-master-itm
-
+# Windows (PowerShell with Visual Studio / CMake)
 cmake -S . -B build
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-*(On Windows with MSVC, the shared library builds to `build/Release/itm_core.dll` — set `$env:ITM_CORE_LIB="build\Release\itm_core.dll"` before launching Python if not in `build/`.)*
-
-### With NVIDIA CUDA GPU Enabled
-```bash
-cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DITM_ENABLE_CUDA=ON
-cmake --build build-cuda -j
-```
-
 ---
 
-## 3. Launch the Interactive GUI (**Hydraulic Master Studio**)
+## 3. Using **Hydraulic Master Studio Pro** (Commercial Workbench + Built-In Python IDE)
 
-```bash
-python3 ui/studio_server.py --port 8080
-```
+Once `launch_studio.py` opens **`http://127.0.0.1:8080`**, you have a full engineering workstation inspired by Bentley OpenFlows HAMMER, InfoWorks ICM, and QGIS:
 
-Then open your browser to **`http://127.0.0.1:8080`**.
+### Commercial Workbench Features:
+1. **Top Ribbon Toolbar:**
+   - **Project & Scenarios:** Switch between 6 verified presets or Save/Open `.hmproj` project files.
+   - **Simulation & A/B Compare:** Hit **Run Transient (`F5`)**, then click **Pin Baseline** to lock your current run and overlay a second run directly on the Profile & Time-History charts!
+   - **View Options:** Toggle Min/Max Surge Envelopes, Cavitation Glow, or switch between **Dark / Light Engineering Themes**.
+   - **GIS & Export:** Download **QGIS GeoJSON** (WGS84 surge/cavitation corridor) or **Probe CSV** traces in one click.
+2. **Model Explorer & Property Grid (Left Panel):**
+   - Inspect and edit Conduit Shape (`CIRCULAR`, `RECTANGULAR`, `TRAPEZOIDAL`, `EGG`, `HORSESHOE`), dimensions, wave speed $a$, spatial order (`1st` vs `2nd MUSCL-RK2`), `NS` pressurization stabilizer, Barotropic HEM cavitation parameters, and boundary conditions.
+3. **4 Engineering Viewport Tabs:**
+   - **Longitudinal Profile:** Animated HGL + pressure envelope + vapor pockets + live hover crosshair tooltip + live cross-section mini-preview.
+   - **Cross-Section Studio:** High-res conduit fill view + exact normalized geometric curves $A(h), T(h), c(h)$.
+   - **Pressure & Cavitation History:** Downstream probe trace with **A/B Baseline Overlay** and vapor void-fraction chart.
+   - **GIS Spatial Hazard Map:** Plan-view reach corridor color-coded by peak surge & cavitation risk plus per-reach attribute table.
 
-### What You Can Try Inside the GUI:
-1. **Pick a Preset (top-left dropdown):**
-   - *Bergant & Simpson (1999) Lab Cavitation (`v0 = 0.30 m/s`)* — Watch the pressure drop to `-10 m` vapor head, amber vapor bubbles open at the closed valve, and the famous **~91 m super-Joukowsky spike** hit on collapse!
-   - *Rapid Filling Pressurization Bore (`Circular`, `a = 1000 m/s`)* — Change **Bore Stabilizer NS** between `0` and `4` to see our 30x spike-suppression upgrade live!
-   - *Egg-Shaped Municipal Sewer Surge* & *Horseshoe Hydropower Tunnel Cavitation* — Click anywhere along the longitudinal pipe plot to watch the **live cross-section fill & vapor pocket** at that station!
-   - *Ritter Dry-Bed Dam-Break* — Toggle **Spatial Order** between `1st-Order HLLS` and `2nd-Order MUSCL-RK2` to see sharper shock resolution!
-2. **Export GIS Data for QGIS:** Click **GIS GeoJSON** in the left panel to download a WGS84 `.geojson` corridor with per-reach surge & cavitation hazard attributes ready to drag into QGIS.
+### Built-In Python IDE & Interactive Console (Bottom Dock):
+Click **Python IDE** in the top ribbon (or expand the bottom dock) to run Python **directly inside the software** against the live C++20/CUDA engine:
+- **5 Built-In Templates** ready to run with **`Ctrl+Enter`**:
+  1. *Inspect Active Model & Run*
+  2. *Parametric Wave-Speed Sweep* (`a = 600..1400 m/s`)
+  3. *A/B Overlay: Bore Stabilizer (`NS=0` vs `NS=4`)* — automatically pins `NS=0` as baseline and runs `NS=4` live on the charts!
+  4. *Multi-Shape Performance Benchmark* (`Circular`, `Box`, `Egg`, `Horseshoe`)
+  5. *Custom Arch Polygon & QGIS GeoJSON Export*
+- **Pre-loaded Live Variables & Helpers:**
+  - `itm` (`itm_master` engine), `PipeSolver`, `ShapeType`, `BoundaryType`, `CavitationModel`, `eval_geometry`
+  - `model` (synced with the GUI Property Grid), `last_result`, `PRESETS`
+  - `run_model(cfg)` — runs C++20/CUDA solver and refreshes all GUI charts!
+  - `compare_scenario("Label", cfg)` — pins a scenario onto the GUI A/B comparison overlay!
+  - `export_geojson("my_corridor.geojson")` — writes a QGIS-ready GeoJSON file into `gis/exports/`.
+- **Interactive `>>>` REPL Line:** Type any quick Python expression at the bottom of the dock (e.g., `eval_geometry(ShapeType.EGG, 1.5, 0, 0, True, 0.9)` or `last_result["stats"]["peak_head_ever"]`) and press `Enter`.
 
 ---
 
