@@ -1,0 +1,842 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Hydraulic Master Studio — Next-Gen ITM Transient Simulator</title>
+<style>
+  :root {
+    --bg: #0b111b;
+    --panel: #121a28;
+    --panel-2: #182235;
+    --border: #25344d;
+    --text: #e6edf7;
+    --muted: #8fa3bf;
+    --accent: #38bdf8;
+    --accent-2: #22d3ee;
+    --water: #0ea5e9;
+    --surge: #f43f5e;
+    --cav: #f59e0b;
+    --ok: #10b981;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 18px;
+    background: linear-gradient(90deg, #0f172a, #132038);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 8px;
+    background: linear-gradient(135deg, #0284c7, #06b6d4);
+    display: grid; place-items: center; font-weight: 800; color: #fff; font-size: 16px;
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand span { font-size: 11px; color: var(--muted); display: block; }
+  .header-badges { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+  .pill {
+    padding: 4px 10px; border-radius: 999px; background: var(--panel-2);
+    border: 1px solid var(--border); color: var(--accent-2); font-weight: 600;
+  }
+  .pill.ok { color: var(--ok); border-color: #164e3c; }
+
+  .workspace {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 330px 1fr;
+    min-height: 0;
+  }
+
+  /* Sidebar */
+  aside {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 11px;
+  }
+  .section h3 {
+    margin: 0 0 8px 0;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--accent);
+  }
+  label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    color: var(--muted);
+    margin: 5px 0;
+    gap: 8px;
+  }
+  select, input[type="number"], input[type="text"] {
+    background: #0d1523;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 7px;
+    font-size: 12px;
+    width: 135px;
+  }
+  select.full { width: 100%; margin-bottom: 6px; padding: 6px 8px; }
+  .preset-desc { font-size: 11px; color: var(--muted); line-height: 1.4; margin: 4px 0 0 0; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .btn-row { display: flex; gap: 8px; }
+  button {
+    cursor: pointer;
+    border: none;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 12px;
+    padding: 9px 12px;
+    transition: transform 0.08s ease, opacity 0.15s;
+  }
+  button:active { transform: scale(0.98); }
+  .btn-primary {
+    flex: 1;
+    background: linear-gradient(135deg, #0284c7, #06b6d4);
+    color: #fff;
+  }
+  .btn-secondary {
+    background: #1e2d45;
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .btn-small { padding: 5px 10px; font-size: 11px; }
+
+  /* Main visual area */
+  main {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 12px;
+    gap: 10px;
+    overflow: hidden;
+  }
+  .kpi-bar {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .kpi .k { font-size: 10px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.6px; }
+  .kpi .v { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .v.accent { color: var(--accent); }
+  .kpi .v.ok { color: var(--ok); }
+  .kpi .v.surge { color: var(--surge); }
+  .kpi .v.cav { color: var(--cav); }
+
+  .charts-grid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 2.1fr 1fr;
+    grid-template-rows: 1.25fr 1fr;
+    gap: 10px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .card-head h2 { margin: 0; font-size: 12px; font-weight: 600; color: #dbeafe; }
+  .card-head .sub { font-size: 11px; color: var(--muted); }
+  .canvas-wrap { flex: 1; position: relative; min-height: 0; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 6px; background: #090f19; }
+
+  .playback-bar {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+  }
+  .playback-bar input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .time-readout { min-width: 120px; text-align: right; font-variant-numeric: tabular-nums; color: var(--accent-2); font-weight: 600; }
+  .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted); align-items: center; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">HM</div>
+    <div>
+      <h1>Hydraulic Master Studio — Next-Gen ITM</h1>
+      <span>C++20 / CUDA Shock-Capturing FVM · Multi-Shape Conduits · Barotropic HEM Cavitation · GIS Export</span>
+    </div>
+  </div>
+  <div class="header-badges">
+    <span class="pill" id="backendBadge">Detecting Engine...</span>
+    <span class="pill ok" id="statusBadge">Ready</span>
+  </div>
+</header>
+
+<div class="workspace">
+  <aside>
+    <div class="section">
+      <h3>1. Benchmark Presets</h3>
+      <select id="presetSelect" class="full"></select>
+      <p class="preset-desc" id="presetDesc"></p>
+    </div>
+
+    <div class="section">
+      <h3>2. Pipe Shape & Geometry</h3>
+      <label>Conduit Shape
+        <select id="shape">
+          <option value="CIRCULAR">Circular</option>
+          <option value="RECTANGULAR">Rectangular / Box</option>
+          <option value="TRAPEZOIDAL">Trapezoidal</option>
+          <option value="EGG">Egg-Shaped Sewer</option>
+          <option value="HORSESHOE">Horseshoe Tunnel</option>
+          <option value="TABULATED">Custom Polygon</option>
+        </select>
+      </label>
+      <label><span id="p1Label">Diameter D (m)</span> <input id="p1" type="number" step="any" value="1.0"></label>
+      <label id="p2Row"><span id="p2Label">Height H (m)</span> <input id="p2" type="number" step="any" value="1.0"></label>
+      <label id="p3Row"><span>Side Slope m</span> <input id="p3" type="number" step="any" value="0.5"></label>
+      <label>Length L (m) <input id="length" type="number" step="any" value="100"></label>
+      <label>Bed Slope S0 <input id="slope" type="number" step="any" value="0.001"></label>
+      <label>Manning n <input id="manning_n" type="number" step="any" value="0.012"></label>
+    </div>
+
+    <div class="section">
+      <h3>3. Numerics, Speed & Cavitation</h3>
+      <label>Wave Speed a (m/s) <input id="wave_speed_a" type="number" step="any" value="1000"></label>
+      <label>Grid Cells N <input id="num_cells" type="number" step="10" value="120"></label>
+      <label>CFL Number <input id="cfl" type="number" step="0.05" value="0.8"></label>
+      <label>Spatial Order
+        <select id="spatial_order">
+          <option value="1">1st-Order HLLS (Fast)</option>
+          <option value="2">2nd-Order MUSCL-RK2</option>
+        </select>
+      </label>
+      <label>Bore Stabilizer NS <input id="pressurization_stencil" type="number" min="0" max="10" value="4"></label>
+      <label>Cavitation Mode
+        <select id="cavitation_model">
+          <option value="NONE_VENTILATED">Ventilated Sewer (TPA)</option>
+          <option value="BAROTROPIC_HEM">Sealed Cavitation (HEM)</option>
+        </select>
+      </label>
+      <label>Vapor Head hv (m) <input id="vapor_head_hv" type="number" step="0.5" value="-10.0"></label>
+      <label>2-Phase Speed ac <input id="cav_wave_speed_ac" type="number" step="1" value="5.0"></label>
+    </div>
+
+    <div class="section">
+      <h3>4. Initial & Boundary Conditions</h3>
+      <label>Init Mode
+        <select id="init_mode">
+          <option value="uniform">Uniform Depth & Vel</option>
+          <option value="steady_pressurized">Steady Pressurized HGL</option>
+          <option value="dambreak">Ritter Dry-Bed Dam-Break</option>
+          <option value="lake_at_rest">Lake-at-Rest (WSE)</option>
+        </select>
+      </label>
+      <label>Init Head / Depth (m) <input id="init_head" type="number" step="any" value="0.6"></label>
+      <label>Init Velocity (m/s) <input id="init_velocity" type="number" step="any" value="0.0"></label>
+      <label>Left BC
+        <select id="left_bc_type">
+          <option value="CONSTANT_DEPTH">Constant Head/Depth</option>
+          <option value="REFLECTIVE_WALL">Closed Valve / Wall</option>
+          <option value="TRANSMISSIVE">Open Outflow</option>
+          <option value="CONSTANT_DISCHARGE">Constant Discharge</option>
+        </select>
+      </label>
+      <label>Left BC Value <input id="left_bc_val" type="number" step="any" value="4.0"></label>
+      <label>Right BC
+        <select id="right_bc_type">
+          <option value="TRANSMISSIVE">Open Outflow</option>
+          <option value="REFLECTIVE_WALL">Closed Valve / Wall</option>
+          <option value="CONSTANT_DEPTH">Constant Head/Depth</option>
+          <option value="CONSTANT_DISCHARGE">Constant Discharge</option>
+        </select>
+      </label>
+      <label>Right BC Value <input id="right_bc_val" type="number" step="any" value="0.0"></label>
+      <label>Duration t_end (s) <input id="t_end" type="number" step="any" value="2.0"></label>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn-primary" id="runBtn">Run C++20 Engine</button>
+      <button class="btn-secondary" id="geojsonBtn" title="Export GIS GeoJSON for QGIS">GIS GeoJSON</button>
+    </div>
+  </aside>
+
+  <main>
+    <div class="kpi-bar">
+      <div class="kpi"><div class="k">Throughput</div><div class="v accent" id="kpiMcups">—</div></div>
+      <div class="kpi"><div class="k">Wall Time</div><div class="v" id="kpiWall">—</div></div>
+      <div class="kpi"><div class="k">Rel. Mass Error</div><div class="v ok" id="kpiMass">—</div></div>
+      <div class="kpi"><div class="k">Peak Gauge Head</div><div class="v surge" id="kpiPeak">—</div></div>
+      <div class="kpi"><div class="k">Min Gauge Head</div><div class="v" id="kpiMin">—</div></div>
+      <div class="kpi"><div class="k">Max Vapor Void</div><div class="v cav" id="kpiCav">—</div></div>
+    </div>
+
+    <div class="charts-grid">
+      <div class="card">
+        <div class="card-head">
+          <h2>Longitudinal Hydraulic Grade Line (HGL) & Cavitation Zones</h2>
+          <div class="legend">
+            <span><i class="dot" style="background:#38bdf8"></i>HGL</span>
+            <span><i class="dot" style="background:#f43f5e"></i>Max Envelope</span>
+            <span><i class="dot" style="background:#f59e0b"></i>Vapor Cavity</span>
+            <span class="sub">Click pipe to move section probe</span>
+          </div>
+        </div>
+        <div class="canvas-wrap"><canvas id="profileCanvas"></canvas></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Live Cross-Section & Fill</h2>
+          <span class="sub" id="xsecMeta">Station x = —</span>
+        </div>
+        <div class="canvas-wrap"><canvas id="xsecCanvas"></canvas></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Downstream Probe Pressure & Vapor Time-History</h2>
+          <span class="sub" id="probeMeta">Gauge Head (m)</span>
+        </div>
+        <div class="canvas-wrap"><canvas id="probeCanvas"></canvas></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>GIS Pipeline Alignment & Surge/Cavitation Risk Map</h2>
+          <span class="sub">WGS84 Corridor · QGIS Ready</span>
+        </div>
+        <div class="canvas-wrap"><canvas id="gisCanvas"></canvas></div>
+      </div>
+    </div>
+
+    <div class="playback-bar">
+      <button class="btn-secondary btn-small" id="playBtn">Pause</button>
+      <button class="btn-secondary btn-small" id="restartBtn">Restart</button>
+      <input type="range" id="timeSlider" min="0" max="100" value="0">
+      <div class="time-readout" id="timeReadout">t = 0.000 s</div>
+    </div>
+  </main>
+</div>
+
+<script>
+let presets = {};
+let simData = null;
+let frameIdx = 0;
+let playing = true;
+let animTimer = null;
+let selectedCell = -1;
+
+const $ = (id) => document.getElementById(id);
+
+function updateShapeLabels() {
+  const s = $("shape").value;
+  $("p2Row").style.display = (s === "RECTANGULAR" || s === "TRAPEZOIDAL") ? "flex" : "none";
+  $("p3Row").style.display = (s === "TRAPEZOIDAL") ? "flex" : "none";
+  if (s === "CIRCULAR") $("p1Label").textContent = "Diameter D (m)";
+  else if (s === "RECTANGULAR") { $("p1Label").textContent = "Width B (m)"; $("p2Label").textContent = "Height H (m)"; }
+  else if (s === "TRAPEZOIDAL") { $("p1Label").textContent = "Bottom B0 (m)"; $("p2Label").textContent = "Height H (m)"; }
+  else if (s === "EGG") $("p1Label").textContent = "Height H (m)";
+  else if (s === "HORSESHOE") $("p1Label").textContent = "Diameter D (m)";
+  else $("p1Label").textContent = "Scale (Custom)";
+}
+
+function applyPreset(key) {
+  const p = presets[key];
+  if (!p) return;
+  $("presetDesc").textContent = p.description;
+  for (const field of [
+    "shape", "p1", "p2", "p3", "length", "slope", "manning_n", "wave_speed_a",
+    "num_cells", "cfl", "spatial_order", "pressurization_stencil", "cavitation_model",
+    "vapor_head_hv", "cav_wave_speed_ac", "init_mode", "init_head", "init_velocity",
+    "left_bc_type", "left_bc_val", "right_bc_type", "right_bc_val", "t_end"
+  ]) {
+    if ($(field) && p[field] !== undefined) $(field).value = p[field];
+  }
+  updateShapeLabels();
+}
+
+function collectPayload() {
+  return {
+    shape: $("shape").value,
+    p1: parseFloat($("p1").value),
+    p2: parseFloat($("p2").value),
+    p3: parseFloat($("p3").value),
+    closed_top: $("init_mode").value !== "dambreak",
+    length: parseFloat($("length").value),
+    slope: parseFloat($("slope").value),
+    manning_n: parseFloat($("manning_n").value),
+    wave_speed_a: parseFloat($("wave_speed_a").value),
+    num_cells: parseInt($("num_cells").value, 10),
+    cfl: parseFloat($("cfl").value),
+    spatial_order: parseInt($("spatial_order").value, 10),
+    pressurization_stencil: parseInt($("pressurization_stencil").value, 10),
+    cavitation_model: $("cavitation_model").value,
+    vapor_head_hv: parseFloat($("vapor_head_hv").value),
+    cav_wave_speed_ac: parseFloat($("cav_wave_speed_ac").value),
+    init_mode: $("init_mode").value,
+    init_head: parseFloat($("init_head").value),
+    init_velocity: parseFloat($("init_velocity").value),
+    left_bc_type: $("left_bc_type").value,
+    left_bc_val: parseFloat($("left_bc_val").value),
+    right_bc_type: $("right_bc_type").value,
+    right_bc_val: parseFloat($("right_bc_val").value),
+    t_end: parseFloat($("t_end").value),
+    n_frames: 110
+  };
+}
+
+async function runSimulation() {
+  $("statusBadge").textContent = "Solving C++20...";
+  $("runBtn").disabled = true;
+  try {
+    const resp = await fetch("/api/simulate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectPayload())
+    });
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    simData = data;
+    selectedCell = Math.floor(data.x.length * 0.85);
+    frameIdx = 0;
+    $("timeSlider").max = data.frames.length - 1;
+    $("timeSlider").value = 0;
+    updateKPIs(data.stats);
+    $("statusBadge").textContent = `${data.stats.total_steps.toLocaleString()} steps solved`;
+    renderAll();
+  } catch (err) {
+    $("statusBadge").textContent = "Error: " + err.message;
+  } finally {
+    $("runBtn").disabled = false;
+  }
+}
+
+function updateKPIs(s) {
+  $("kpiMcups").textContent = `${s.mcups.toFixed(1)} MCUPS`;
+  $("kpiWall").textContent = `${s.wall_time_ms.toFixed(1)} ms`;
+  $("kpiMass").textContent = s.rel_mass_err.toExponential(2);
+  $("kpiPeak").textContent = `${s.peak_gauge_hp.toFixed(2)} m`;
+  $("kpiMin").textContent = `${s.min_gauge_hp.toFixed(2)} m`;
+  $("kpiCav").textContent = `${(s.max_vapor_fraction_ever * 100).toFixed(2)}%`;
+  $("backendBadge").textContent = s.backend;
+}
+
+function fitCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(100, Math.floor(rect.width * dpr));
+  const h = Math.max(80, Math.floor(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+function drawProfile() {
+  const { ctx, w, h } = fitCanvas($("profileCanvas"));
+  ctx.clearRect(0, 0, w, h);
+  if (!simData) return;
+
+  const pad = { l: 52, r: 16, t: 18, b: 30 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+
+  const x = simData.x;
+  const z = simData.z_bed;
+  const crown = simData.crown;
+  const envMax = simData.envelopes.max_hgl;
+  const envMin = simData.envelopes.min_hgl;
+  const fr = simData.frames[frameIdx];
+
+  const yMin = Math.min(...z, ...envMin) - 0.1 * Math.max(1, Math.max(...envMax) - Math.min(...z));
+  const yMax = Math.max(...crown, ...envMax) + 0.1 * Math.max(1, Math.max(...envMax) - Math.min(...z));
+  const L = simData.meta.length;
+
+  const X = (xv) => pad.l + (xv / L) * pw;
+  const Y = (yv) => pad.t + ph * (1 - (yv - yMin) / Math.max(1e-6, yMax - yMin));
+
+  // Grid
+  ctx.strokeStyle = "#1b283d";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#7c92b0";
+  ctx.font = "10px sans-serif";
+  for (let i = 0; i <= 4; i++) {
+    const yv = yMin + (i / 4) * (yMax - yMin);
+    const yp = Y(yv);
+    ctx.beginPath(); ctx.moveTo(pad.l, yp); ctx.lineTo(w - pad.r, yp); ctx.stroke();
+    ctx.fillText(yv.toFixed(1) + "m", 4, yp + 3);
+  }
+  for (let i = 0; i <= 4; i++) {
+    const xv = (i / 4) * L;
+    const xp = X(xv);
+    ctx.beginPath(); ctx.moveTo(xp, pad.t); ctx.lineTo(xp, h - pad.b); ctx.stroke();
+    ctx.fillText(xv.toFixed(0) + "m", xp - 12, h - 10);
+  }
+
+  // Pipe interior fill (clamped to pipe crown)
+  ctx.fillStyle = "rgba(14, 165, 233, 0.35)";
+  ctx.beginPath();
+  ctx.moveTo(X(x[0]), Y(z[0]));
+  for (let i = 0; i < x.length; i++) {
+    const topWater = Math.min(crown[i], Math.max(z[i], fr.hgl[i]));
+    ctx.lineTo(X(x[i]), Y(topWater));
+  }
+  for (let i = x.length - 1; i >= 0; i--) ctx.lineTo(X(x[i]), Y(z[i]));
+  ctx.closePath();
+  ctx.fill();
+
+  // Vapor cavity zones (glowing amber)
+  for (let i = 0; i < x.length; i++) {
+    if (fr.vf[i] > 1e-4) {
+      const cx = X(x[i]);
+      const cw = Math.max(3, pw / x.length);
+      const alpha = Math.min(0.95, 0.25 + fr.vf[i] * 12);
+      ctx.fillStyle = `rgba(245, 158, 11, ${alpha})`;
+      ctx.fillRect(cx - cw * 0.5, Y(crown[i]) - 3, cw, Math.max(6, Y(z[i]) - Y(crown[i]) + 6));
+    }
+  }
+
+  // Pipe crown & invert
+  ctx.strokeStyle = "#94a3b8";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  x.forEach((xv, i) => i ? ctx.lineTo(X(xv), Y(z[i])) : ctx.moveTo(X(xv), Y(z[i])));
+  ctx.stroke();
+  ctx.beginPath();
+  x.forEach((xv, i) => i ? ctx.lineTo(X(xv), Y(crown[i])) : ctx.moveTo(X(xv), Y(crown[i])));
+  ctx.stroke();
+
+  // Max/Min surge envelopes
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "rgba(244, 63, 94, 0.8)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  x.forEach((xv, i) => i ? ctx.lineTo(X(xv), Y(envMax[i])) : ctx.moveTo(X(xv), Y(envMax[i])));
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+  ctx.beginPath();
+  x.forEach((xv, i) => i ? ctx.lineTo(X(xv), Y(envMin[i])) : ctx.moveTo(X(xv), Y(envMin[i])));
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Active HGL curve
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  x.forEach((xv, i) => i ? ctx.lineTo(X(xv), Y(fr.hgl[i])) : ctx.moveTo(X(xv), Y(fr.hgl[i])));
+  ctx.stroke();
+
+  // Selected cross-section cursor
+  if (selectedCell >= 0 && selectedCell < x.length) {
+    const sx = X(x[selectedCell]);
+    ctx.strokeStyle = "#22d3ee";
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(sx, pad.t); ctx.lineTo(sx, h - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function drawCrossSection() {
+  const { ctx, w, h } = fitCanvas($("xsecCanvas"));
+  ctx.clearRect(0, 0, w, h);
+  if (!simData) return;
+
+  const xs = simData.cross_section;
+  const fr = simData.frames[frameIdx];
+  const idx = Math.max(0, Math.min(simData.x.length - 1, selectedCell));
+  const yDepth = fr.y[idx];
+  const vf = fr.vf[idx];
+  const H = xs.height;
+  const W = Math.max(xs.max_width, 1e-6);
+
+  $("xsecMeta").textContent = `x=${simData.x[idx].toFixed(1)}m · y=${yDepth.toFixed(2)}m · vf=${(vf*100).toFixed(2)}%`;
+
+  const margin = 28;
+  const scale = Math.min((w - 2 * margin) / W, (h - 2 * margin - 18) / H);
+  const cx = w / 2;
+  const baseY = h - margin;
+
+  const buildPath = () => {
+    ctx.beginPath();
+    for (let i = 0; i < xs.eta.length; i++) {
+      const px = cx + 0.5 * xs.width[i] * scale;
+      const py = baseY - xs.eta[i] * scale;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    for (let i = xs.eta.length - 1; i >= 0; i--) {
+      const px = cx - 0.5 * xs.width[i] * scale;
+      const py = baseY - xs.eta[i] * scale;
+      ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  };
+
+  ctx.save();
+  buildPath();
+  ctx.clip();
+
+  // Fill water inside clipped conduit shape
+  const fillFrac = Math.max(0, Math.min(1, yDepth / H));
+  const waterTopY = baseY - fillFrac * H * scale;
+  ctx.fillStyle = yDepth > H ? "rgba(244, 63, 94, 0.55)" : "rgba(14, 165, 233, 0.65)";
+  ctx.fillRect(0, waterTopY, w, baseY - waterTopY + 4);
+
+  // Vapor cavity pocket at crown if cavitating
+  if (vf > 1e-4) {
+    const cavH = Math.max(8, Math.min(H * scale * 0.65, vf * H * scale * 8));
+    ctx.fillStyle = "rgba(245, 158, 11, 0.85)";
+    ctx.fillRect(0, baseY - H * scale, w, cavH);
+  }
+  ctx.restore();
+
+  // Conduit wall outline
+  buildPath();
+  ctx.strokeStyle = "#cbd5e1";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  // Status tag
+  ctx.fillStyle = vf > 1e-4 ? "#f59e0b" : (yDepth > H ? "#f43f5e" : "#38bdf8");
+  ctx.font = "bold 11px sans-serif";
+  const label = vf > 1e-4
+    ? `CAVITATING (${(vf*100).toFixed(2)}% vapor)`
+    : (yDepth > H ? `PRESSURIZED (+${(yDepth - H).toFixed(2)} m)` : `FREE SURFACE (${(fillFrac*100).toFixed(0)}% full)`);
+  ctx.fillText(label, 10, 18);
+}
+
+function drawProbeChart() {
+  const { ctx, w, h } = fitCanvas($("probeCanvas"));
+  ctx.clearRect(0, 0, w, h);
+  if (!simData) return;
+
+  const pr = simData.probes;
+  const pad = { l: 50, r: 16, t: 16, b: 26 };
+  const pw = w - pad.l - pad.r;
+  const ph = h - pad.t - pad.b;
+
+  const vals = [...pr.downstream_hp, ...pr.midpoint_hp, 0];
+  const yMin = Math.min(...vals) - 2;
+  const yMax = Math.max(...vals) + 2;
+  const tMax = pr.t[pr.t.length - 1] || 1;
+
+  const X = (tv) => pad.l + (tv / tMax) * pw;
+  const Y = (yv) => pad.t + ph * (1 - (yv - yMin) / Math.max(1e-6, yMax - yMin));
+
+  ctx.strokeStyle = "#1b283d";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#7c92b0";
+  ctx.font = "10px sans-serif";
+  for (let i = 0; i <= 4; i++) {
+    const yv = yMin + (i / 4) * (yMax - yMin);
+    ctx.beginPath(); ctx.moveTo(pad.l, Y(yv)); ctx.lineTo(w - pad.r, Y(yv)); ctx.stroke();
+    ctx.fillText(yv.toFixed(1) + "m", 4, Y(yv) + 3);
+  }
+
+  // Vapor pressure line if sealed cavitation
+  if (simData.meta.cavitation_model === "BAROTROPIC_HEM") {
+    const hv = simData.meta.vapor_head_hv;
+    if (hv >= yMin && hv <= yMax) {
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "#f59e0b";
+      ctx.beginPath(); ctx.moveTo(pad.l, Y(hv)); ctx.lineTo(w - pad.r, Y(hv)); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#f59e0b";
+      ctx.fillText("hv=" + hv + "m", pad.l + 4, Y(hv) - 4);
+    }
+  }
+
+  // Midpoint trace
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  pr.t.forEach((tv, i) => i ? ctx.lineTo(X(tv), Y(pr.midpoint_hp[i])) : ctx.moveTo(X(tv), Y(pr.midpoint_hp[i])));
+  ctx.stroke();
+
+  // Downstream valve/outlet trace
+  ctx.strokeStyle = "#f43f5e";
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  pr.t.forEach((tv, i) => i ? ctx.lineTo(X(tv), Y(pr.downstream_hp[i])) : ctx.moveTo(X(tv), Y(pr.downstream_hp[i])));
+  ctx.stroke();
+
+  // Current playback time marker
+  const curT = simData.frames[frameIdx].t;
+  ctx.strokeStyle = "#22d3ee";
+  ctx.beginPath(); ctx.moveTo(X(curT), pad.t); ctx.lineTo(X(curT), h - pad.b); ctx.stroke();
+}
+
+function drawGISMap() {
+  const { ctx, w, h } = fitCanvas($("gisCanvas"));
+  ctx.clearRect(0, 0, w, h);
+  if (!simData) return;
+
+  // Dark cartographic grid
+  ctx.strokeStyle = "#142033";
+  ctx.lineWidth = 1;
+  for (let gx = 0; gx < w; gx += 32) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+  for (let gy = 0; gy < h; gy += 32) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+
+  const x = simData.x;
+  const z = simData.z_bed;
+  const H = simData.meta.crown_height;
+  const fr = simData.frames[frameIdx];
+  const envMax = simData.envelopes.max_hgl;
+  const envVf = simData.envelopes.max_vf;
+  const L = simData.meta.length;
+
+  const pad = 28;
+  const pt = (i) => {
+    const f = x[i] / L;
+    const px = pad + f * (w - 2 * pad);
+    const py = h * 0.68 - f * (h * 0.36) - Math.sin(Math.PI * f) * (h * 0.14);
+    return [px, py];
+  };
+
+  for (let i = 0; i < x.length - 1; i++) {
+    const [x0, y0] = pt(i);
+    const [x1, y1] = pt(i + 1);
+    const peakHp = envMax[i] - z[i] - H;
+    const vf = Math.max(envVf[i], fr.vf[i]);
+    ctx.strokeStyle = vf > 1e-4 ? "#f59e0b" : (peakHp > 25 ? "#f43f5e" : "#38bdf8");
+    ctx.lineWidth = 6;
+    ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+  }
+
+  // Inlet & Outlet nodes
+  const [ix, iy] = pt(0);
+  const [ox, oy] = pt(x.length - 1);
+  ctx.fillStyle = "#10b981"; ctx.beginPath(); ctx.arc(ix, iy, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#f43f5e"; ctx.beginPath(); ctx.arc(ox, oy, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#cbd5e1"; ctx.font = "10px sans-serif";
+  ctx.fillText("Inlet / Tank", ix - 8, iy + 18);
+  ctx.fillText("Valve / Outlet", ox - 58, oy - 12);
+
+  // Legend
+  ctx.fillStyle = "#8fa3bf";
+  ctx.fillText("Blue: Normal · Red: High Surge (>25m) · Amber: Cavitation Risk", 10, h - 10);
+}
+
+function renderAll() {
+  if (!simData) return;
+  $("timeSlider").value = frameIdx;
+  $("timeReadout").textContent = `t = ${simData.frames[frameIdx].t.toFixed(3)} s`;
+  drawProfile();
+  drawCrossSection();
+  drawProbeChart();
+  drawGISMap();
+}
+
+function startLoop() {
+  if (animTimer) clearInterval(animTimer);
+  animTimer = setInterval(() => {
+    if (!playing || !simData) return;
+    frameIdx = (frameIdx + 1) % simData.frames.length;
+    renderAll();
+  }, 65);
+}
+
+$("profileCanvas").addEventListener("click", (e) => {
+  if (!simData) return;
+  const rect = e.target.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - 52) / (rect.width - 68)));
+  selectedCell = Math.round(frac * (simData.x.length - 1));
+  renderAll();
+});
+
+$("shape").addEventListener("change", updateShapeLabels);
+$("presetSelect").addEventListener("change", (e) => { applyPreset(e.target.value); runSimulation(); });
+$("runBtn").addEventListener("click", runSimulation);
+$("playBtn").addEventListener("click", () => {
+  playing = !playing;
+  $("playBtn").textContent = playing ? "Pause" : "Play";
+});
+$("restartBtn").addEventListener("click", () => { frameIdx = 0; renderAll(); });
+$("timeSlider").addEventListener("input", (e) => {
+  playing = false;
+  $("playBtn").textContent = "Play";
+  frameIdx = parseInt(e.target.value, 10);
+  renderAll();
+});
+$("geojsonBtn").addEventListener("click", async () => {
+  const resp = await fetch("/api/export_geojson", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(collectPayload())
+  });
+  const gj = await resp.json();
+  const blob = new Blob([JSON.stringify(gj, null, 2)], { type: "application/geo+json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `hydraulic_master_${$("shape").value.toLowerCase()}_envelope.geojson`;
+  a.click();
+});
+window.addEventListener("resize", renderAll);
+
+async function init() {
+  const resp = await fetch("/api/info");
+  const info = await resp.json();
+  presets = info.presets;
+  $("backendBadge").textContent = info.cuda_available ? "CUDA GPU Ready" : "CPU OpenMP (fp64)";
+  const sel = $("presetSelect");
+  Object.entries(presets).forEach(([k, v]) => {
+    const opt = document.createElement("option");
+    opt.value = k;
+    opt.textContent = v.name;
+    sel.appendChild(opt);
+  });
+  applyPreset("bergant_simpson_low");
+  startLoop();
+  await runSimulation();
+}
+init();
+</script>
+</body>
+</html>
