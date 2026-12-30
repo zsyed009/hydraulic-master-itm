@@ -74,6 +74,8 @@ public:
     void initialize_uniform(double piezometric_depth, double discharge);
     void initialize_lake_at_rest(double water_surface_elevation);
     void initialize_custom(const std::vector<double>& A_init, const std::vector<double>& Q_init);
+    void sync_external_state(const std::vector<double>& A_new, const std::vector<double>& Q_new,
+                             double new_time, int64_t new_step_count, double add_net_inflow = 0.0);
 
     void set_left_bc(const BoundaryCondition& bc) { config_.left_bc = bc; }
     void set_right_bc(const BoundaryCondition& bc) { config_.right_bc = bc; }
@@ -125,6 +127,7 @@ private:
 
     std::vector<CellPrimitives> prim_;
     std::vector<double> omega_;
+    std::vector<double> omega_raw_;
     std::vector<double> A_stage1_;
     std::vector<double> Q_stage1_;
     std::vector<double> A_next_;

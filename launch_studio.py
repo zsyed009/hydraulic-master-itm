@@ -109,6 +109,7 @@ def main() -> None:
     parser.add_argument("--rebuild", action="store_true", help="Force CMake rebuild before launch")
     parser.add_argument("--cuda", action="store_true", help="Enable NVIDIA CUDA build (-DITM_ENABLE_CUDA=ON)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    parser.add_argument("--inp", help="Optional EPA-SWMM 5 (.inp) sewer network to pre-load")
     args = parser.parse_args()
 
     engine = find_compiled_engine()
@@ -144,6 +145,8 @@ def main() -> None:
 
     server_script = REPO_ROOT / "ui" / "studio_server.py"
     cmd = [sys.executable, str(server_script), "--host", args.host, "--port", str(port)]
+    if args.inp:
+        cmd.extend(["--inp", str(Path(args.inp).resolve())])
     try:
         subprocess.run(cmd, check=False, cwd=str(REPO_ROOT))
     except KeyboardInterrupt:

@@ -196,71 +196,129 @@ struct ConduitGeometry {
     }
 
     /**
-     * Standard municipal egg-shaped sewer profile (height H, crown radius R_top = H/3,
-     * invert radius R_bot = H/6, max width W = 2H/3).
+     * Exact standard municipal Egg-shaped sewer profile (DIN 4263 / EPA-SWMM xsect.c):
+     *   - Total height H, max width W = 2H/3
+     *   - Upper crown semicircle: center (0, 2H/3), radius r = H/3  for y in [2H/3, H]
+     *   - Side arcs: center (+-2H/3, 2H/3), radius R = H            for y in [H/15, 2H/3]
+     *   - Invert arc: center (0, H/6), radius r_b = H/6             for y in [0, H/15]
+     * Exact full area = 0.5105 * H^2 (matches EPA-SWMM xsect.c to <0.1%).
      */
-    static ConduitGeometry egg_shaped(double total_height, int32_t n_stations = 49) {
+    static ConduitGeometry egg_shaped(double total_height, int32_t n_stations = 64) {
         if (total_height <= 0.0) {
             throw std::invalid_argument("Egg-shaped height must be positive");
         }
-        n_stations = std::clamp(n_stations, 9, kMaxTabulatedStations);
+        n_stations = std::clamp(n_stations, 16, kMaxTabulatedStations);
         double e[kMaxTabulatedStations];
         double w[kMaxTabulatedStations];
-        const double r_top = total_height / 3.0;
-        const double r_bot = total_height / 6.0;
-        const double y_mid = 2.0 * total_height / 3.0;
+        const double H = total_height;
+        const double r_top = H / 3.0;
+        const double r_bot = H / 6.0;
+        const double y_tan = H / 15.0;       // Exact 3-4-5 tangent knot between invert & side arcs
+        const double y_mid = 2.0 * H / 3.0;  // Springing line between side arcs & top semicircle
 
-        for (int32_t i = 0; i < n_stations; ++i) {
-            const double frac = static_cast<double>(i) / static_cast<double>(n_stations - 1);
-            const double y = frac * total_height;
-            e[i] = y;
-            double half_w = 0.0;
+        auto eval_egg_width = [&](double y) -> double {
+            if (y <= 0.0 || y >= H) return 0.0;
             if (y >= y_mid) {
                 const double dy = y - y_mid;
-                half_w = std::sqrt(std::max(0.0, r_top * r_top - dy * dy));
-            } else if (y <= r_bot) {
-                const double dy = r_bot - y;
-                half_w = std::sqrt(std::max(0.0, r_bot * r_bot - dy * dy));
-            } else {
-                // Smooth side arc connecting (r_bot, r_bot) to (y_mid, r_top)
-                const double t = (y - r_bot) / (y_mid - r_bot);
-                const double s = t * t * (3.0 - 2.0 * t);  // C1 Hermite transition
-                half_w = r_bot + (r_top - r_bot) * s;
+                return 2.0 * std::sqrt(std::max(0.0, r_top * r_top - dy * dy));
             }
-            w[i] = 2.0 * half_w;
+            if (y >= y_tan) {
+                const double dy = y - y_mid;
+                return 2.0 * std::max(0.0, std::sqrt(std::max(0.0, H * H - dy * dy)) - y_mid);
+            }
+            const double dy = y - r_bot;
+            return 2.0 * std::sqrt(std::max(0.0, r_bot * r_bot - dy * dy));
+        };
+
+        // Concentrate stations cleanly with exact knots at y_tan and y_mid
+        const int32_t n1 = std::max(4, n_stations / 8);          // [0, y_tan]
+        const int32_t n2 = std::max(8, (n_stations * 5) / 10);   // (y_tan, y_mid]
+        const int32_t n3 = n_stations - 1 - n1 - n2;             // (y_mid, H]
+        int32_t idx = 0;
+        for (int32_t k = 0; k <= n1; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n1);
+            e[idx] = y_tan * (t * t);  // quadratic clustering near invert curvature
+            w[idx] = eval_egg_width(e[idx]);
+            ++idx;
         }
-        return tabulated(e, w, n_stations, true);
+        for (int32_t k = 1; k <= n2; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n2);
+            e[idx] = y_tan + (y_mid - y_tan) * t;
+            w[idx] = eval_egg_width(e[idx]);
+            ++idx;
+        }
+        for (int32_t k = 1; k <= n3; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n3);
+            // Cosine clustering toward crown y = H for smooth top closure
+            const double s = std::sin(0.5 * kPi * t);
+            e[idx] = y_mid + (H - y_mid) * s;
+            w[idx] = (k == n3) ? 0.0 : eval_egg_width(e[idx]);
+            ++idx;
+        }
+        e[idx - 1] = H;
+        w[idx - 1] = 0.0;
+        return tabulated(e, w, idx, true);
     }
 
     /**
-     * Standard horseshoe tunnel profile (height = width = D; semicircular top arch,
-     * gently curved invert and side walls).
+     * Exact standard USBR / EPA-SWMM Horseshoe tunnel profile (height = width = D):
+     *   - Top crown semicircle: center (0, D/2), radius D/2        for y in [D/2, D]
+     *   - Side arcs: center (+-D/2, D/2), radius D                 for y in [y_b, D/2]
+     *   - Bottom invert arc: center (0, D), radius D               for y in [0, y_b]
+     *   - Exact intersection knot y_b = D * (3 - sqrt(7)) / 4 ≈ 0.088562 * D
+     * Exact full area = 0.8293 * D^2 (matches EPA-SWMM xsect.c to <0.1%).
      */
-    static ConduitGeometry horseshoe(double diameter, int32_t n_stations = 49) {
+    static ConduitGeometry horseshoe(double diameter, int32_t n_stations = 64) {
         if (diameter <= 0.0) {
             throw std::invalid_argument("Horseshoe diameter must be positive");
         }
-        n_stations = std::clamp(n_stations, 9, kMaxTabulatedStations);
+        n_stations = std::clamp(n_stations, 16, kMaxTabulatedStations);
         double e[kMaxTabulatedStations];
         double w[kMaxTabulatedStations];
-        const double R = 0.5 * diameter;
+        const double D = diameter;
+        const double R = 0.5 * D;
+        const double y_b = D * (3.0 - std::sqrt(7.0)) * 0.25;
 
-        for (int32_t i = 0; i < n_stations; ++i) {
-            const double frac = static_cast<double>(i) / static_cast<double>(n_stations - 1);
-            const double y = frac * diameter;
-            e[i] = y;
-            double half_w = 0.0;
+        auto eval_hs_width = [&](double y) -> double {
+            if (y <= 0.0 || y >= D) return 0.0;
             if (y >= R) {
                 const double dy = y - R;
-                half_w = std::sqrt(std::max(0.0, R * R - dy * dy));
-            } else {
-                // Lower half: smooth widening from 0 at invert to R at springing line y = R
-                const double t = y / R;
-                half_w = R * std::pow(t, 0.35);
+                return 2.0 * std::sqrt(std::max(0.0, R * R - dy * dy));
             }
-            w[i] = 2.0 * half_w;
+            if (y >= y_b) {
+                const double dy = y - R;
+                return 2.0 * std::max(0.0, std::sqrt(std::max(0.0, D * D - dy * dy)) - R);
+            }
+            const double dy = D - y;
+            return 2.0 * std::sqrt(std::max(0.0, D * D - dy * dy));
+        };
+
+        const int32_t n1 = std::max(4, n_stations / 6);          // [0, y_b]
+        const int32_t n2 = std::max(8, (n_stations * 4) / 10);   // (y_b, D/2]
+        const int32_t n3 = n_stations - 1 - n1 - n2;             // (D/2, D]
+        int32_t idx = 0;
+        for (int32_t k = 0; k <= n1; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n1);
+            e[idx] = y_b * (t * t);
+            w[idx] = eval_hs_width(e[idx]);
+            ++idx;
         }
-        return tabulated(e, w, n_stations, true);
+        for (int32_t k = 1; k <= n2; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n2);
+            e[idx] = y_b + (R - y_b) * t;
+            w[idx] = eval_hs_width(e[idx]);
+            ++idx;
+        }
+        for (int32_t k = 1; k <= n3; ++k) {
+            const double t = static_cast<double>(k) / static_cast<double>(n3);
+            const double s = std::sin(0.5 * kPi * t);
+            e[idx] = R + (D - R) * s;
+            w[idx] = (k == n3) ? 0.0 : eval_hs_width(e[idx]);
+            ++idx;
+        }
+        e[idx - 1] = D;
+        w[idx - 1] = 0.0;
+        return tabulated(e, w, idx, true);
     }
 
     // -------- Device/Host Geometry Evaluations --------

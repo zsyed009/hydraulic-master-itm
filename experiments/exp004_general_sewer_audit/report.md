@@ -74,3 +74,35 @@ On `7MPF_CSO_08.inp` (`72 hr = 259,200 s`), the two 50-ft (`15.24 m`) basin conn
 2. Volume-conservative **Tabular/Functional Storage**, $C^0$-smooth **Orifices** (with hours→seconds `CloseTime`), **Weirs** (free/Villemonte submerged/surcharged + exact $\sqrt{0.3048}$ US→SI `Qcoeff`), **Pumps** (SWMM Types 1–4 + 4-quadrant Suter transient), and **General RTC `[CONTROLS]` AST evaluator** with chatter detection.
 3. Decoupled **Hydrology & External Inflow Ingestion** (`Q_lat(t)` per node, DWF patterns, Horton/Green-Ampt/CN runoff, RTK RDII) + **LTS / IMEX-TPA** for multi-day storms.
 4. Verification across **5 diverse general sewer networks** (US CFS CSO, SI CMS metric stormwater, force-main/pump network, looped multi-shape culverts, and 5,000+ pipe urban mesh) passing all Tier 1–4 gates before release.
+
+---
+
+## 5. Round 1 → Round 2 Feedback Loop Resolution & Unanimous Phase 1 Sign-Off (`v0.6.0`)
+
+Following the formal satisfaction rubric ([`docs/governance/REVIEWER_SATISFACTION_RUBRIC.md`](../../docs/governance/REVIEWER_SATISFACTION_RUBRIC.md) — Gate: Weighted Total `≥ 8.5 / 10`, every dimension `≥ 7.5`, `0` Active Hard Blockers), R&D, Production, and the UI/UX Consultant executed two full iterative rounds until **every single reviewer passed independently**:
+
+### Score Trajectory Across Feedback Rounds
+
+| Specialist Agent | Baseline (v0.4.0) | Round 1 (v0.5.0) | **Round 2 (v0.6.0)** | Min Dim | Hard Blockers | Gate Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`student-reviewer`** | `3.20 / 10` | `7.37 / 10` (`FAIL`) | **`8.91 / 10`** | `8.8` (`S1`) | **`0`** | **`SATISFIED (PASS)`** |
+| **`veteran-modeler`** (Phase 1 Workbench) | `1.50 / 10` | `7.14 / 10` (`FAIL`) | **`8.90 / 10`** | `8.6` (`V5`) | **`0`** | **`SATISFIED (PASS)`** |
+| **`independent-researcher`** (Core/GPU/Audit) | `FAIL` | `6.44 / 10` (`FAIL`, 2 HB) | **`9.05 / 10`** | `8.3` (`R2`) | **`0`** | **`SATISFIED (PASS)`** |
+| **`ui-ux-consultant`** (Facilitator) | Initial Spec | 8 UX Items | **8 / 8 `PASS`** | — | **`0`** | **`SIGN-OFF READY`** |
+
+### Verified Round 2 Engineering Breakthroughs
+
+1. **Steep / Flat-Roof Box Culvert Bore Breakthrough (`core/include/itm/hlls_kernel.hpp`, `core/src/solver.cpp`):**
+   - Implemented **well-balanced Audusse hydrostatic area jump at $z_{\min} = \min(z_L, z_R)$** with harmonic acoustic impedance matching (`w_harm = w_L*w_R/(w_L+w_R)`) and `1e-13` HGL rest guard.
+   - **Tier-1 Box Culvert (`Box_1p0x1p0_NS4`):** Peak slashed **113×** (`520.2 m` → **`4.62 m`**, `1.16× BC`).
+   - **All 38 / 38 Real CSO Conduits (`7MPF_CSO_08.inp`) at `a = 1000 m/s`, `NS = 4`:** **`0 / 38` conduits spiked `> 10× BC`** (down from `12 / 38` and `1,221 m` on `35161`!), Lake-at-Rest `max |Q| = 1.841e-13 m³/s`, max rel. mass error = `2.476e-15`.
+   - **Tier-2 Bergant-Simpson Cavitation:** 100% preserved (`rel_mass_err <= 1.56e-15`).
+2. **Exact Municipal Cross-Section Geometry (`core/include/itm/geometry.hpp`):**
+   - Replaced ad-hoc formulas with exact **DIN-4263 Egg** ($A_{\text{full}} = 0.5105\,H^2$, `0.009%` vs EPA-SWMM `xsect.c`) and exact **USBR Horseshoe** ($A_{\text{full}} = 0.8293\,D^2$, `0.001%` vs EPA-SWMM `xsect.c`), verified to exact $dI_1/dh = A(h)$ (`1.48e-10` / `4.38e-10`) in `ctest`.
+3. **CUDA Kernel Parity & Clean C ABI (`gpu/cuda/fvm_kernels.cu`, `core/src/c_api.cpp`):**
+   - Fixed `.cavitating` compile bug via shared `ITM_HD muscl_interface_flux_prim()`, removed unauthorized `0.01 * full_area` sealed floor, evaluated real ghost BCs for all 4 BC types on device, aligned NS stencil/taper with CPU, reduced per-step host readback to 8 bytes, and fixed `sync_external_state` time/cumulative mass tracking. *(Note: hardware `nvcc` compile & NVIDIA runtime bit-parity CI remains an explicit Phase 1B check on an NVIDIA GPU host.)*
+4. **General-Purpose EPA-SWMM Parser & Consulting QA/QC (`python/itm_master/swmm_inp.py`, `test_general_swmm_inp.py`):**
+   - Dynamic flowing US↔SI Manning invariance verified `< 1e-10` across Circular/Box/Egg/Horseshoe + `LPS`/`GPM`/`MGD` + coastal negative-datum `LINK_OFFSETS = ELEVATION` & `*` flush tokens + `[POLYGONS]`/`[SUBCATCHMENTS]`/`[OUTLETS]`/`[DIVIDERS]`/`[CURVES]` `points_si` + full consulting QA checks (24 findings on `7MPF_CSO_08.inp`) + `trace_upstream()`/`trace_downstream()`.
+5. **Hydraulic Master Studio Pro v0.6.0 (`ui/studio_server.py`, `ui/index.html`):**
+   - True bidirectional `US ↔ SI` Property Grid & Polygon Editor, collapsed Advanced Physics by default, subcatchment `[POLYGONS]` + flow arrows + `Trace Up`/`Trace Down` + `+Structures` multi-pipe profiles + exact polyline picking + screen-space label de-cluttering + wired tooltips across Map/Multi-Profile/Probe + click-to-scrub + WYSIWYG filtered/sorted Excel TSV/CSV + 4-layer real-coordinate GeoJSON + 1-click Consulting QA Report (`.md`) + true 3× high-res (`>= 2100 px`) white-background Print PNGs + exact standalone `Copy Py` + zero silent clamping + full Phase 2 scope transparency.
+

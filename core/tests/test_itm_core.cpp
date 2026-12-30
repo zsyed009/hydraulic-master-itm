@@ -140,17 +140,24 @@ int main() {
     test_geometry_identities("Circular(D=1.2)", itm::ConduitGeometry::circular(1.2));
     test_geometry_identities("Rectangular(2.0x1.5)", itm::ConduitGeometry::rectangular(2.0, 1.5));
     test_geometry_identities("Trapezoidal(1.0,1.5,m=0.5)", itm::ConduitGeometry::trapezoidal(1.0, 1.5, 0.5));
-    test_geometry_identities("EggShaped(H=1.8)", itm::ConduitGeometry::egg_shaped(1.8));
-    test_geometry_identities("Horseshoe(D=2.0)", itm::ConduitGeometry::horseshoe(2.0));
+    const auto egg_18 = itm::ConduitGeometry::egg_shaped(1.8);
+    const auto horse_20 = itm::ConduitGeometry::horseshoe(2.0);
+    test_geometry_identities("EggShaped(H=1.8)", egg_18);
+    test_geometry_identities("Horseshoe(D=2.0)", horse_20);
+
+    // Exact municipal standard full areas vs EPA-SWMM xsect.c (DIN-4263 Egg: 0.5105*H^2, USBR Horseshoe: 0.8293*D^2)
+    expect_near(egg_18.full_area / (1.8 * 1.8), 0.5105, 0.0005, "DIN-4263 Egg A_full / H^2 == 0.5105");
+    expect_near(horse_20.full_area / (2.0 * 2.0), 0.8293, 0.0005, "USBR Horseshoe A_full / D^2 == 0.8293");
 
     // Free-surface sloped lake-at-rest across shapes
     test_lake_at_rest("Sloped Circular Free-Surface", itm::ConduitGeometry::circular(1.2), 0.005, 0.9);
     test_lake_at_rest("Sloped Rectangular Free-Surface", itm::ConduitGeometry::rectangular(2.0, 1.5), 0.005, 1.1);
-    test_lake_at_rest("Sloped Egg Free-Surface", itm::ConduitGeometry::egg_shaped(1.8), 0.005, 1.2);
+    test_lake_at_rest("Sloped Egg Free-Surface", egg_18, 0.005, 1.2);
     // Wet-dry sloped shore at rest
     test_lake_at_rest("Sloped Circular Wet-Dry Shore", itm::ConduitGeometry::circular(1.2), 0.01, 0.5);
     // Mixed-flow (part free-surface, part pressurized) sloped pipe at rest
     test_lake_at_rest("Sloped Circular Mixed-Flow Rest", itm::ConduitGeometry::circular(1.0), 0.01, 1.4);
+    test_lake_at_rest("Sloped Box Mixed-Flow Rest", itm::ConduitGeometry::rectangular(2.0, 1.0), 0.01, 1.4);
 
     // 2nd-order well-balanced MUSCL + SSP-RK2 sloped lake-at-rest check
     {

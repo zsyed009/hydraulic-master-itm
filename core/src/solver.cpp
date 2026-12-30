@@ -44,6 +44,7 @@ PipeSolver::PipeSolver(const PipeConfig& config) : config_(config) {
 
     prim_.resize(N);
     omega_.resize(N);
+    omega_raw_.resize(N);
     A_stage1_.resize(N);
     Q_stage1_.resize(N);
     A_next_.resize(N);
@@ -113,6 +114,23 @@ void PipeSolver::initialize_custom(const std::vector<double>& A_init, const std:
     state_.step_count = 0;
     initial_volume_ = total_water_volume();
     cumulative_net_inflow_ = 0.0;
+}
+
+void PipeSolver::sync_external_state(
+    const std::vector<double>& A_new,
+    const std::vector<double>& Q_new,
+    double new_time,
+    int64_t new_step_count,
+    double add_net_inflow) {
+    if (static_cast<int32_t>(A_new.size()) != config_.num_cells ||
+        static_cast<int32_t>(Q_new.size()) != config_.num_cells) {
+        throw std::invalid_argument("External state arrays must match num_cells");
+    }
+    state_.A = A_new;
+    state_.Q = Q_new;
+    state_.time = new_time;
+    state_.step_count = new_step_count;
+    cumulative_net_inflow_ += add_net_inflow;
 }
 
 void PipeSolver::compute_ghost_state(
@@ -226,7 +244,11 @@ double PipeSolver::evaluate_primitives_and_max_speed(
             }
 
             if (near_press) {
-                const double y_star = std::max(max_y, y_thresh) + 0.001 * std::max(std::fabs(max_y), 1.0);
+                // Malekpour & Karney (2016): exact dA_pos so omega smoothly approaches `a`
+                // as A -> full_area, while capping y_star to prevent positive-feedback
+                // amplification from any transient spike.
+                const double y_capped = std::min(std::max(max_y, y_thresh), 6.0 * y_thresh);
+                const double y_star = y_capped + 0.001 * std::max(std::fabs(y_capped), 1.0);
                 const double A_star = geom.area_from_piezometric_depth_cav(y_star, a, cav);
                 const double P_star = geom.pressure_force_over_rho_cav(A_star, a, cav);
                 const double dA_pos = A_star - A_in[i];
@@ -239,6 +261,26 @@ double PipeSolver::evaluate_primitives_and_max_speed(
                     if (sp > max_speed) max_speed = sp;
                 }
             }
+        }
+        // Taper the elevated free-surface transition celerity smoothly across NS cells
+        // so bores cushion cleanly over the full NS stencil on all shapes (including
+        // small-height circular and steep wide rectangular culverts).
+        std::copy(omega_.begin(), omega_.end(), omega_raw_.begin());
+        for (int32_t i = 0; i < N; ++i) {
+            if (prim_[i].pressurized || A_in[i] <= A_dry) continue;
+            double best = omega_raw_[i];
+            const int32_t j0 = std::max(0, i - ns);
+            const int32_t j1 = std::min(N - 1, i + ns);
+            for (int32_t j = j0; j <= j1; ++j) {
+                if (prim_[j].pressurized || A_in[j] <= A_dry) continue;
+                const int32_t dist = std::abs(j - i);
+                const double weight = 1.0 - static_cast<double>(dist) / static_cast<double>(ns + 1);
+                const double cand = prim_[i].c + weight * (omega_raw_[j] - prim_[i].c);
+                if (cand > best) best = cand;
+            }
+            omega_[i] = best;
+            const double sp = std::fabs(prim_[i].u) + best;
+            if (sp > max_speed) max_speed = sp;
         }
     }
 
@@ -260,15 +302,13 @@ void PipeSolver::euler_stage(
     const auto& cav = config_.cavitation;
     const double a = config_.wave_speed_a;
     const double A_dry = effective_dry_area_;
-    const double full_area = geom.full_area;
-    const bool sealed = (cav.model != CavitationModel::NoneVentilated);
 
     const double z_gL = state_.z_bed[0] + config_.slope * dx_;
     const double z_gR = state_.z_bed[N - 1] - config_.slope * dx_;
 
     {
         const InterfaceFlux fl = hlls_interface_flux_prim(
-            full_area, A_gL, Q_gL, z_gL, p_gL, A_in[0], Q_in[0], state_.z_bed[0], prim_[0],
+            geom, cav, a, A_gL, Q_gL, z_gL, p_gL, A_in[0], Q_in[0], state_.z_bed[0], prim_[0],
             p_gL.c, omega_[0], A_dry);
         f1_[0] = fl.f1;
         f2_minus_[0] = fl.f2_minus;
@@ -276,7 +316,7 @@ void PipeSolver::euler_stage(
     }
     {
         const InterfaceFlux fr = hlls_interface_flux_prim(
-            full_area, A_in[N - 1], Q_in[N - 1], state_.z_bed[N - 1], prim_[N - 1], A_gR, Q_gR, z_gR, p_gR,
+            geom, cav, a, A_in[N - 1], Q_in[N - 1], state_.z_bed[N - 1], prim_[N - 1], A_gR, Q_gR, z_gR, p_gR,
             omega_[N - 1], p_gR.c, A_dry);
         f1_[N] = fr.f1;
         f2_minus_[N] = fr.f2_minus;
@@ -289,7 +329,7 @@ void PipeSolver::euler_stage(
 #endif
         for (int32_t i = 1; i < N; ++i) {
             const InterfaceFlux fl = hlls_interface_flux_prim(
-                full_area,
+                geom, cav, a,
                 A_in[i - 1], Q_in[i - 1], state_.z_bed[i - 1], prim_[i - 1],
                 A_in[i], Q_in[i], state_.z_bed[i], prim_[i],
                 omega_[i - 1], omega_[i], A_dry);
@@ -302,67 +342,10 @@ void PipeSolver::euler_stage(
 #pragma omp parallel for if (N >= 1024)
 #endif
         for (int32_t i = 1; i < N; ++i) {
-            const int32_t iL = i - 1;
-            const int32_t iR = i;
-
-            const bool safe_2nd =
-                (iL > 0) && (iR < N - 1) &&
-                (A_in[iL - 1] > A_dry) && (A_in[iL] > A_dry) &&
-                (A_in[iR] > A_dry) && (A_in[iR + 1] > A_dry) &&
-                (prim_[iL - 1].pressurized == prim_[iL].pressurized) &&
-                (prim_[iL].pressurized == prim_[iR].pressurized) &&
-                (prim_[iR].pressurized == prim_[iR + 1].pressurized);
-
-            if (!safe_2nd) {
-                const InterfaceFlux fl = hlls_interface_flux_prim(
-                    full_area,
-                    A_in[iL], Q_in[iL], state_.z_bed[iL], prim_[iL],
-                    A_in[iR], Q_in[iR], state_.z_bed[iR], prim_[iR],
-                    omega_[iL], omega_[iR], A_dry);
-                f1_[i] = fl.f1;
-                f2_minus_[i] = fl.f2_minus;
-                f2_plus_[i] = fl.f2_plus;
-                continue;
-            }
-
-            const double H_LL = state_.z_bed[iL - 1] + prim_[iL - 1].y;
-            const double H_L  = state_.z_bed[iL]     + prim_[iL].y;
-            const double H_R  = state_.z_bed[iR]     + prim_[iR].y;
-            const double H_RR = state_.z_bed[iR + 1] + prim_[iR + 1].y;
-
-            const double dH_L = minmod(H_L - H_LL, H_R - H_L);
-            const double dH_R = minmod(H_R - H_L,  H_RR - H_R);
-            const double dQ_L = minmod(Q_in[iL] - Q_in[iL - 1], Q_in[iR] - Q_in[iL]);
-            const double dQ_R = minmod(Q_in[iR] - Q_in[iL],     Q_in[iR + 1] - Q_in[iR]);
-
-            const double yL_rec = (H_L + 0.5 * dH_L) - state_.z_bed[iL];
-            const double yR_rec = (H_R - 0.5 * dH_R) - state_.z_bed[iR];
-
-            if (!sealed && (yL_rec <= 0.0 || yR_rec <= 0.0)) {
-                const InterfaceFlux fl = hlls_interface_flux_prim(
-                    full_area,
-                    A_in[iL], Q_in[iL], state_.z_bed[iL], prim_[iL],
-                    A_in[iR], Q_in[iR], state_.z_bed[iR], prim_[iR],
-                    omega_[iL], omega_[iR], A_dry);
-                f1_[i] = fl.f1;
-                f2_minus_[i] = fl.f2_minus;
-                f2_plus_[i] = fl.f2_plus;
-                continue;
-            }
-
-            const double AL_rec = geom.area_from_piezometric_depth_cav(yL_rec, a, cav);
-            const double AR_rec = geom.area_from_piezometric_depth_cav(yR_rec, a, cav);
-            const double QL_rec = Q_in[iL] + 0.5 * dQ_L;
-            const double QR_rec = Q_in[iR] - 0.5 * dQ_R;
-
-            const CellPrimitives pL_rec = geom.eval_primitives_cav(AL_rec, QL_rec, a, A_dry, cav);
-            const CellPrimitives pR_rec = geom.eval_primitives_cav(AR_rec, QR_rec, a, A_dry, cav);
-
-            const InterfaceFlux fl = hlls_interface_flux_prim(
-                full_area,
-                AL_rec, QL_rec, state_.z_bed[iL], pL_rec,
-                AR_rec, QR_rec, state_.z_bed[iR], pR_rec,
-                std::max(pL_rec.c, omega_[iL]), std::max(pR_rec.c, omega_[iR]), A_dry);
+            const InterfaceFlux fl = muscl_interface_flux_prim(
+                geom, cav, a,
+                A_in.data(), Q_in.data(), state_.z_bed.data(), prim_.data(), omega_.data(),
+                i - 1, i, N, A_dry);
             f1_[i] = fl.f1;
             f2_minus_[i] = fl.f2_minus;
             f2_plus_[i] = fl.f2_plus;

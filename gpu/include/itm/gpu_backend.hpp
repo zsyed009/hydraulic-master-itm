@@ -23,6 +23,7 @@ SimulationStats run_pipe_cuda(
     std::vector<double>& A_inout,
     std::vector<double>& Q_inout,
     double target_time,
-    int64_t max_steps);
+    int64_t max_steps,
+    double start_time = 0.0);
 
 }  // namespace itm::gpu

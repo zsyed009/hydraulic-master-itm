@@ -192,8 +192,12 @@ int32_t itm_solver_run_until(
         if (prefer_gpu && itm::gpu::cuda_available()) {
             std::vector<double> A_buf = handle->solver->state().A;
             std::vector<double> Q_buf = handle->solver->state().Q;
-            stats = itm::gpu::run_pipe_cuda(handle->solver->config(), A_buf, Q_buf, target_time, max_steps);
-            handle->solver->initialize_custom(A_buf, Q_buf);
+            const double t_start = handle->solver->state().time;
+            const int64_t steps_prev = handle->solver->state().step_count;
+            stats = itm::gpu::run_pipe_cuda(
+                handle->solver->config(), A_buf, Q_buf, target_time, max_steps, t_start);
+            handle->solver->sync_external_state(
+                A_buf, Q_buf, stats.final_time, steps_prev + stats.total_steps, stats.cumulative_net_inflow);
         } else {
             stats = handle->solver->run_until(target_time, max_steps);
         }
